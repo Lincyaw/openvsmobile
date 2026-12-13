@@ -246,6 +246,23 @@ jobs:
           --build-name '${{ steps.android-meta.outputs.build_name }}'
           --build-number '${{ steps.android-meta.outputs.build_number }}'
 
+      - name: Build private Iroh APK with the same signing key
+        working-directory: next/app
+        run: |
+          set -euo pipefail
+          apk=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          cp "$apk" "$RUNNER_TEMP/standard.apk"
+          flutter build apk --release --split-per-abi --target-platform android-arm64 \
+            --dart-define=OPENVSMOBILE_PRIVATE_IROH=true \
+            --build-name '${{ steps.android-meta.outputs.build_name }}' \
+            --build-number '${{ steps.android-meta.outputs.build_number }}'
+          if cmp -s "$apk" "$RUNNER_TEMP/standard.apk"; then
+            echo "::error::Private and standard APKs are identical"
+            exit 1
+          fi
+          mv "$apk" build/app/outputs/flutter-apk/app-private.apk
+          mv "$RUNNER_TEMP/standard.apk" "$apk"
+
       - name: Stage APKs and sha256 sidecars
         id: stage
         run: |
@@ -261,6 +278,7 @@ jobs:
           # the literal `app-` keeps the APK assets visually distinct from the
           # backend tarballs that share the same Release page.
           declare -A map=(
+            ["app-private.apk"]="openvsmobile-app-${tag}-private-arm64-v8a.apk"
             ["app-arm64-v8a-release.apk"]="openvsmobile-app-${tag}-arm64-v8a.apk"
           )
           for src_name in "${!map[@]}"; do
@@ -348,6 +366,8 @@ jobs:
             echo "| \`install.sh\` | (no checksum) |"
             echo
             echo '### Android'
+            echo
+            echo 'Choose the `private` APK for a self-hosted Iroh relay or direct connections. It blocks default n0 discovery. Scan a fresh pairing QR from your configured backend. Both APKs share the same application ID.'
             echo
             echo '| File | SHA-256 |'
             echo '| --- | --- |'
