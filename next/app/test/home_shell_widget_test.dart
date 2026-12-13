@@ -179,6 +179,33 @@ class _FakeTerminalHub extends TerminalHub {
 }
 
 void main() {
+  testWidgets('side navigation keeps the selected tab across rotation', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final appState = AppState(client: BackendClient());
+    addTearDown(appState.dispose);
+    await _pumpHomeShell(tester, appState: appState);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationRail),
+        matching: find.text('Settings'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final settings = tester.element(find.byType(SettingsTab));
+    tester.view.physicalSize = const Size(800, 1200);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+      3,
+    );
+    expect(tester.element(find.byType(SettingsTab)), same(settings));
+  });
+
   testWidgets('bottom nav shows destinations in the spec order', (
     tester,
   ) async {

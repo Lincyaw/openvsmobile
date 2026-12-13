@@ -303,8 +303,33 @@ class _HomeShellState extends State<HomeShell> {
     final activeBackend = widget.state.activeBackend;
     final showActiveBackendConnectionBanner =
         _tab == _kFilesTabIndex || _tab == _kPluginsTabIndex;
+    final size = MediaQuery.sizeOf(context);
+    final wide = size.width >= 840 && size.width > size.height;
+    const destinations = [
+      NavigationDestination(
+        icon: Icon(Icons.folder_outlined),
+        selectedIcon: Icon(Icons.folder),
+        label: 'Files',
+      ),
+      NavigationDestination(
+        icon: Icon(Icons.terminal_outlined),
+        selectedIcon: Icon(Icons.terminal),
+        label: 'Terminal',
+      ),
+      NavigationDestination(
+        icon: Icon(Icons.extension_outlined),
+        selectedIcon: Icon(Icons.extension),
+        label: 'Plugins',
+      ),
+      NavigationDestination(
+        icon: Icon(Icons.settings_outlined),
+        selectedIcon: Icon(Icons.settings),
+        label: 'Settings',
+      ),
+    ];
     return Scaffold(
       appBar: AppBar(
+        toolbarHeight: wide ? 48 : null,
         titleSpacing: 0,
         title: _buildAppBarTitle(cur),
         actions: [
@@ -315,74 +340,77 @@ class _HomeShellState extends State<HomeShell> {
           ),
         ],
       ),
-      body: Column(
+      body: Row(
         children: [
-          if (showActiveBackendConnectionBanner)
-            _ConnectionBanner(
-              state: connState,
-              backendName: activeBackend == null
-                  ? null
-                  : _backendDisplayName(activeBackend),
-              lastError: widget.appState.lastConnectionError,
-              onOpenSettings: _openSettings,
+          if (wide)
+            NavigationRail(
+              scrollable: true,
+              selectedIndex: _tab,
+              onDestinationSelected: _selectTab,
+              labelType: NavigationRailLabelType.all,
+              destinations: [
+                for (final destination in destinations)
+                  NavigationRailDestination(
+                    icon: destination.icon,
+                    selectedIcon: destination.selectedIcon,
+                    label: Text(destination.label),
+                  ),
+              ],
             ),
           Expanded(
-            child: IndexedStack(
-              index: _tab,
+            child: Column(
               children: [
-                FilesTab(appState: widget.appState),
-                TerminalTab(
-                  appState: widget.appState,
-                  terminalHub: widget.terminalHub,
-                  activeBackendId: widget.state.activeBackendId,
-                  settingsStore: widget.settingsStore,
-                  onOpenFilesForSession: _openFilesForTerminalSession,
-                  onOpenFilesForBackendSession:
-                      _openFilesForBackendTerminalSession,
-                ),
-                PluginsTab(appState: widget.appState),
-                SettingsTab(
-                  appState: widget.appState,
-                  settingsStore: widget.settingsStore,
-                  backendState: widget.state,
-                  systemTrayController: widget.systemTrayController,
-                  isActive: _tab == _kSettingsTabIndex,
-                  onOpenBackends: widget.onOpenBackends,
-                  onNotificationPrefsChanged: widget.onNotificationPrefsChanged,
-                  themeMode: widget.themeMode,
-                  onThemeModeChanged: widget.onThemeModeChanged,
+                if (showActiveBackendConnectionBanner)
+                  _ConnectionBanner(
+                    state: connState,
+                    backendName: activeBackend == null
+                        ? null
+                        : _backendDisplayName(activeBackend),
+                    lastError: widget.appState.lastConnectionError,
+                    onOpenSettings: _openSettings,
+                  ),
+                Expanded(
+                  child: IndexedStack(
+                    index: _tab,
+                    children: [
+                      FilesTab(appState: widget.appState),
+                      TerminalTab(
+                        appState: widget.appState,
+                        terminalHub: widget.terminalHub,
+                        activeBackendId: widget.state.activeBackendId,
+                        settingsStore: widget.settingsStore,
+                        onOpenFilesForSession: _openFilesForTerminalSession,
+                        onOpenFilesForBackendSession:
+                            _openFilesForBackendTerminalSession,
+                      ),
+                      PluginsTab(appState: widget.appState),
+                      SettingsTab(
+                        appState: widget.appState,
+                        settingsStore: widget.settingsStore,
+                        backendState: widget.state,
+                        systemTrayController: widget.systemTrayController,
+                        isActive: _tab == _kSettingsTabIndex,
+                        onOpenBackends: widget.onOpenBackends,
+                        onNotificationPrefsChanged:
+                            widget.onNotificationPrefsChanged,
+                        themeMode: widget.themeMode,
+                        onThemeModeChanged: widget.onThemeModeChanged,
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
           ),
         ],
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: _selectTab,
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.folder_outlined),
-            selectedIcon: Icon(Icons.folder),
-            label: 'Files',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.terminal_outlined),
-            selectedIcon: Icon(Icons.terminal),
-            label: 'Terminal',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.extension_outlined),
-            selectedIcon: Icon(Icons.extension),
-            label: 'Plugins',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings),
-            label: 'Settings',
-          ),
-        ],
-      ),
+      bottomNavigationBar: wide
+          ? null
+          : NavigationBar(
+              selectedIndex: _tab,
+              onDestinationSelected: _selectTab,
+              destinations: destinations,
+            ),
     );
   }
 }

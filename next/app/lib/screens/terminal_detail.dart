@@ -1,7 +1,7 @@
 // Full-screen terminal detail view. Pushed as a root-level MaterialPageRoute
 // from the Terminal-tab session list, so the home shell's bottom nav and
 // workspace chooser are not in the widget tree — both naturally disappear.
-// System back pops this route and returns the user to the session list.
+// System back leaves fullscreen first, then returns to the session list.
 //
 // PTY lifecycle is unchanged — popping the detail view does NOT call
 // terminal.dispose; the live `Terminal` instance comes from
@@ -10,9 +10,7 @@
 
 import 'dart:async';
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 
 import '../app_state.dart';
@@ -21,8 +19,9 @@ import '../services/terminal_gesture_host.dart';
 import '../settings_store.dart';
 import '../state/terminal_hub.dart';
 import '../ui/app_tokens.dart';
+import 'terminal/_key_toolbar.dart';
 
-class TerminalDetailScreen extends StatelessWidget {
+class TerminalDetailScreen extends StatefulWidget {
   final AppState? appState;
   final TerminalHub? terminalHub;
   final String? backendId;
@@ -46,13 +45,29 @@ class TerminalDetailScreen extends StatelessWidget {
        );
 
   @override
+  State<TerminalDetailScreen> createState() => _TerminalDetailScreenState();
+}
+
+class _TerminalDetailScreenState extends State<TerminalDetailScreen> {
+  bool _fullscreen = false;
+
+  void _exitFullscreen() => setState(() => _fullscreen = false);
+
+  @override
   Widget build(BuildContext context) {
+    final appState = widget.appState;
+    final terminalHub = widget.terminalHub;
+    final sessionId = widget.sessionId;
+    final onOpenFiles = widget.onOpenFiles;
+    final compact =
+        MediaQuery.orientationOf(context) == Orientation.landscape ||
+        MediaQuery.viewInsetsOf(context).bottom > 0;
     final listenable = terminalHub ?? appState!;
     return AnimatedBuilder(
       animation: listenable,
       builder: (context, _) {
         final hub = terminalHub;
-        final bid = backendId;
+        final bid = widget.backendId;
         final terminal = hub == null
             ? appState!.terminalForIfKnown(sessionId)
             : hub.terminalForIfKnown(bid!, sessionId);
@@ -75,63 +90,87 @@ class TerminalDetailScreen extends StatelessWidget {
             : hub.syncFailed(bid!, sessionId);
         final externalName = session?.externalSessionId;
         final canOpenFiles = session?.workspaceRoot != null;
-        return Scaffold(
-          appBar: AppBar(
-            title: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                if (externalName != null)
-                  Text(
-                    'zellij attach $externalName',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      fontFamily: 'monospace',
+        final fullscreen = _fullscreen && terminal != null;
+        return PopScope(
+          canPop: !fullscreen,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && fullscreen) _exitFullscreen();
+          },
+          child: Scaffold(
+            appBar: fullscreen
+                ? null
+                : AppBar(
+                    toolbarHeight: compact ? 44 : null,
+                    title: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        if (!compact && externalName != null)
+                          Text(
+                            'zellij attach $externalName',
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                  fontFamily: 'monospace',
+                                ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                      ],
                     ),
-                    overflow: TextOverflow.ellipsis,
+                    titleSpacing: 0,
+                    actions: [
+                      if (terminal != null)
+                        IconButton(
+                          icon: const Icon(Icons.fullscreen),
+                          tooltip: 'Enter fullscreen',
+                          onPressed: () => setState(() => _fullscreen = true),
+                        ),
+                      if (canOpenFiles)
+                        IconButton(
+                          icon: const Icon(Icons.folder_open),
+                          tooltip: 'Open Files',
+                          onPressed: onOpenFiles == null
+                              ? null
+                              : () async {
+                                  await onOpenFiles();
+                                  if (context.mounted &&
+                                      Navigator.of(context).canPop()) {
+                                    Navigator.of(context).pop();
+                                  }
+                                },
+                        ),
+                    ],
                   ),
-              ],
+            body: SafeArea(
+              top: fullscreen,
+              bottom: false,
+              child: terminal == null
+                  ? const _TerminalEndedView()
+                  : TerminalSessionView(
+                      key: ValueKey('$sessionId#$generation'),
+                      terminal: terminal,
+                      pausedReason: ready
+                          ? null
+                          : !connected
+                          ? 'Offline · Input paused'
+                          : failed
+                          ? 'Sync failed · Reopen to retry'
+                          : session?.detached == true
+                          ? 'Detached · Reopen to attach'
+                          : 'Syncing · Input paused',
+                      settingsStore: widget.settingsStore,
+                      onExitFullscreen: fullscreen ? _exitFullscreen : null,
+                    ),
             ),
-            titleSpacing: 0,
-            actions: [
-              if (canOpenFiles)
-                IconButton(
-                  icon: const Icon(Icons.folder_open),
-                  tooltip: 'Open Files',
-                  onPressed: onOpenFiles == null
-                      ? null
-                      : () async {
-                          await onOpenFiles!();
-                          if (context.mounted &&
-                              Navigator.of(context).canPop()) {
-                            Navigator.of(context).pop();
-                          }
-                        },
-                ),
-            ],
           ),
-          body: terminal == null
-              ? const _TerminalEndedView()
-              : TerminalSessionView(
-                  key: ValueKey('$sessionId#$generation'),
-                  terminal: terminal,
-                  pausedReason: ready
-                      ? null
-                      : !connected
-                      ? 'Offline · Input paused'
-                      : failed
-                      ? 'Sync failed · Reopen to retry'
-                      : session?.detached == true
-                      ? 'Detached · Reopen to attach'
-                      : 'Syncing · Input paused',
-                  settingsStore: settingsStore,
-                ),
         );
       },
     );
@@ -183,10 +222,12 @@ class TerminalSessionView extends StatefulWidget {
   final Terminal terminal;
   final String? pausedReason;
   final SettingsStore? settingsStore;
+  final VoidCallback? onExitFullscreen;
   const TerminalSessionView({
     super.key,
     required this.terminal,
     this.pausedReason,
+    this.onExitFullscreen,
     this.settingsStore,
   });
 
@@ -263,6 +304,8 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // Scaffold consumes the IME inset before it reaches the body.
+    _keyboardVisible = View.of(context).viewInsets.bottom > 0;
     // Still needed: even though our RawGestureDetector now wins the arena
     // cleanly, the *first* touch after the route animation also drives
     // soft-keyboard show, and we want the focus already attached when
@@ -421,6 +464,13 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
 
   @override
   Widget build(BuildContext context) {
+    final exitButton = widget.onExitFullscreen == null
+        ? null
+        : IconButton(
+            tooltip: 'Exit fullscreen',
+            icon: const Icon(Icons.fullscreen_exit),
+            onPressed: widget.onExitFullscreen,
+          );
     return Column(
       children: [
         Expanded(
@@ -459,13 +509,24 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
             top: false,
             child: Container(
               width: double.infinity,
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
               color: Theme.of(context).colorScheme.secondaryContainer,
-              child: Text(message, textAlign: TextAlign.center),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text(message, textAlign: TextAlign.center),
+                    ),
+                  ),
+                  ?exitButton,
+                ],
+              ),
             ),
           )
         else
-          _KeyToolbar(
+          TerminalKeyToolbar(
+            exitButton: exitButton,
             ctrlArmed: _ctrlArmed,
             altArmed: _altArmed,
             keyboardVisible: _keyboardVisible,
@@ -475,322 +536,6 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
             onKeyboard: _toggleKeyboard,
           ),
       ],
-    );
-  }
-}
-
-// Key-bar geometry. Rows are 40dp so each key keeps a ~36dp touch target
-// while the bar stays two rows tall above the IME.
-const double _kKeyRowHeight = 40;
-const double _kDpadCell = 40;
-
-class _KeyToolbar extends StatelessWidget {
-  final bool ctrlArmed;
-  final bool altArmed;
-  final bool keyboardVisible;
-  final VoidCallback onCtrl;
-  final VoidCallback onAlt;
-  final void Function(TerminalKey key, {bool shift}) onKey;
-  final VoidCallback onKeyboard;
-  const _KeyToolbar({
-    required this.ctrlArmed,
-    required this.altArmed,
-    required this.keyboardVisible,
-    required this.onCtrl,
-    required this.onAlt,
-    required this.onKey,
-    required this.onKeyboard,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    // Two rows of non-arrow keys on the left (modifiers lead), with the
-    // arrows in a keyboard-style inverted-T d-pad pinned to the right.
-    // Keys that users hold (arrows, Del, PgUp/PgDn) auto-repeat.
-    return Material(
-      elevation: 2,
-      child: SafeArea(
-        top: false,
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _KeyRow(
-                    children: [
-                      _KeyBtn(
-                        label: 'Esc',
-                        onTap: () => onKey(TerminalKey.escape),
-                      ),
-                      _KeyBtn(
-                        label: 'Ctrl',
-                        onTap: onCtrl,
-                        highlighted: ctrlArmed,
-                      ),
-                      _KeyBtn(
-                        label: 'Alt',
-                        onTap: onAlt,
-                        highlighted: altArmed,
-                      ),
-                      _KeyBtn(
-                        label: 'Tab',
-                        onTap: () => onKey(TerminalKey.tab),
-                      ),
-                      _KeyBtn(
-                        label: '⇧Tab',
-                        semanticLabel: 'Shift Tab',
-                        onTap: () => onKey(TerminalKey.tab, shift: true),
-                      ),
-                    ],
-                  ),
-                  _KeyRow(
-                    children: [
-                      _KeyBtn(
-                        label: 'Home',
-                        onTap: () => onKey(TerminalKey.home),
-                      ),
-                      _KeyBtn(
-                        label: 'End',
-                        onTap: () => onKey(TerminalKey.end),
-                      ),
-                      _KeyBtn(
-                        label: 'PgUp',
-                        repeat: true,
-                        onTap: () => onKey(TerminalKey.pageUp),
-                      ),
-                      _KeyBtn(
-                        label: 'PgDn',
-                        repeat: true,
-                        onTap: () => onKey(TerminalKey.pageDown),
-                      ),
-                      _KeyBtn(
-                        label: 'Del',
-                        repeat: true,
-                        onTap: () => onKey(TerminalKey.delete),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(right: AppSpacing.xs),
-              child: _DPad(
-                onKey: onKey,
-                keyboardVisible: keyboardVisible,
-                onKeyboard: onKeyboard,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// One horizontally-scrollable row of companion keys. Two of these stack in
-/// [_KeyToolbar]; per-row scrolling keeps the strip from overflowing on
-/// narrow screens while normally showing every key without a scroll.
-class _KeyRow extends StatelessWidget {
-  final List<Widget> children;
-  const _KeyRow({required this.children});
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      height: _kKeyRowHeight,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.xs,
-          vertical: 2,
-        ),
-        children: children,
-      ),
-    );
-  }
-}
-
-/// Keyboard-style arrow cluster: `↑` on top, `← ↓ →` below, every slot a
-/// fixed-width cell so `↑` sits exactly above `↓`. The free top-left slot
-/// holds the show/hide-keyboard toggle.
-class _DPad extends StatelessWidget {
-  final void Function(TerminalKey key, {bool shift}) onKey;
-  final bool keyboardVisible;
-  final VoidCallback onKeyboard;
-  const _DPad({
-    required this.onKey,
-    required this.keyboardVisible,
-    required this.onKeyboard,
-  });
-
-  Widget _arrow(String label, String semantic, TerminalKey key) => SizedBox(
-    width: _kDpadCell,
-    child: _KeyBtn(
-      label: label,
-      semanticLabel: semantic,
-      repeat: true,
-      onTap: () => onKey(key),
-    ),
-  );
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        SizedBox(
-          height: _kKeyRowHeight,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                width: _kDpadCell,
-                child: _KeyBtn(
-                  key: const ValueKey('terminal-keyboard-toggle'),
-                  icon: keyboardVisible ? Icons.keyboard_hide : Icons.keyboard,
-                  semanticLabel: keyboardVisible
-                      ? 'Hide keyboard'
-                      : 'Show keyboard',
-                  onTap: onKeyboard,
-                ),
-              ),
-              _arrow('↑', 'Up', TerminalKey.arrowUp),
-              const SizedBox(width: _kDpadCell),
-            ],
-          ),
-        ),
-        SizedBox(
-          height: _kKeyRowHeight,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _arrow('←', 'Left', TerminalKey.arrowLeft),
-              _arrow('↓', 'Down', TerminalKey.arrowDown),
-              _arrow('→', 'Right', TerminalKey.arrowRight),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// A key-bar button. With [repeat], holding it fires [onTap] repeatedly
-/// after a short delay, like a hardware key.
-class _KeyBtn extends StatefulWidget {
-  final String? label;
-  final IconData? icon;
-  final String? semanticLabel;
-  final VoidCallback onTap;
-  final bool highlighted;
-  final bool repeat;
-  const _KeyBtn({
-    super.key,
-    this.label,
-    this.icon,
-    this.semanticLabel,
-    required this.onTap,
-    this.highlighted = false,
-    this.repeat = false,
-  }) : assert(label != null || icon != null);
-
-  @override
-  State<_KeyBtn> createState() => _KeyBtnState();
-}
-
-class _KeyBtnState extends State<_KeyBtn> {
-  static const _repeatDelay = Duration(milliseconds: 350);
-  static const _repeatInterval = Duration(milliseconds: 60);
-
-  Timer? _repeatTimer;
-
-  void _handleTap() {
-    HapticFeedback.selectionClick();
-    widget.onTap();
-  }
-
-  void _startRepeat() {
-    _handleTap();
-    _repeatTimer?.cancel();
-    _repeatTimer = Timer.periodic(_repeatInterval, (_) => widget.onTap());
-  }
-
-  void _stopRepeat() {
-    _repeatTimer?.cancel();
-    _repeatTimer = null;
-  }
-
-  @override
-  void dispose() {
-    _stopRepeat();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    const padding = EdgeInsets.symmetric(horizontal: 6);
-    const minSize = Size(36, 36);
-    const density = VisualDensity.compact;
-    final Widget content = widget.icon != null
-        ? Icon(widget.icon, size: 18)
-        : Text(widget.label!, style: Theme.of(context).textTheme.labelMedium);
-    Widget button = widget.highlighted
-        ? FilledButton(
-            onPressed: _handleTap,
-            style: FilledButton.styleFrom(
-              padding: padding,
-              visualDensity: density,
-              minimumSize: minSize,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: content,
-          )
-        : OutlinedButton(
-            onPressed: _handleTap,
-            style: OutlinedButton.styleFrom(
-              padding: padding,
-              visualDensity: density,
-              minimumSize: minSize,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: content,
-          );
-    if (widget.repeat) {
-      // A long-press recognizer beside the button's tap recognizer: a
-      // quick tap still wins as a single press, holding past the delay
-      // switches to auto-repeat until the finger lifts.
-      button = RawGestureDetector(
-        gestures: <Type, GestureRecognizerFactory>{
-          LongPressGestureRecognizer:
-              GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-                () => LongPressGestureRecognizer(duration: _repeatDelay),
-                (r) {
-                  r.onLongPressStart = (_) => _startRepeat();
-                  r.onLongPressEnd = (_) => _stopRepeat();
-                  r.onLongPressCancel = _stopRepeat;
-                },
-              ),
-        },
-        child: button,
-      );
-    }
-    if (widget.semanticLabel != null) {
-      button = Semantics(
-        label: widget.semanticLabel,
-        excludeSemantics: true,
-        button: true,
-        child: button,
-      );
-    }
-    return Focus(
-      canRequestFocus: false,
-      descendantsAreFocusable: false,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2),
-        child: button,
-      ),
     );
   }
 }

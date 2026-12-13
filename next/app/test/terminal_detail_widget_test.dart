@@ -39,6 +39,113 @@ Widget _wrap(AppState appState, String sessionId) {
 }
 
 void main() {
+  testWidgets(
+    'phone keyboard frees one row and keeps scrollable shortcuts usable',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 720);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetViewInsets);
+      final output = <String>[];
+      final terminal = Terminal()..onOutput = output.add;
+      var exited = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TerminalSessionView(
+              terminal: terminal,
+              onExitFullscreen: () => exited = true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final view = find.byType(TerminalView);
+      final height = tester.getSize(view).height;
+      await tester.tap(find.text('Ctrl'));
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump();
+      expect(tester.getSize(view).height, height - 300 + 40);
+      terminal.textInput('c');
+      expect(output.last, '\x03');
+      await tester.drag(find.text('Esc'), const Offset(-650, 0));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('PgUp'));
+      expect(output.last, '\x1b[5~');
+      expect(find.byIcon(Icons.keyboard_hide).hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('Exit fullscreen'));
+      expect(exited, isTrue);
+      tester.view.resetViewInsets();
+      await tester.pump();
+      expect(tester.getSize(view).height, height);
+    },
+  );
+
+  testWidgets('fullscreen keeps the session mounted and can exit offline', (
+    tester,
+  ) async {
+    final appState = AppState(client: BackendClient());
+    addTearDown(appState.dispose);
+    appState.debugSetActiveWorkspace(_workspace);
+    appState.debugSeedTerminals(_workspace.id, const [_session]);
+    await tester.pumpWidget(_wrap(appState, _session.id));
+    final session = tester.state(find.byType(TerminalSessionView));
+    final height = tester.getSize(find.byType(TerminalView)).height;
+    await tester.tap(find.byTooltip('Enter fullscreen'));
+    await tester.pump();
+    expect(find.byType(AppBar), findsNothing);
+    expect(
+      tester.getSize(find.byType(TerminalView)).height,
+      greaterThan(height),
+    );
+    expect(find.text('Offline · Input paused'), findsOneWidget);
+    await tester.tap(find.byTooltip('Exit fullscreen'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Enter fullscreen'));
+    await tester.pump();
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.byType(AppBar), findsOneWidget);
+    expect(tester.state(find.byType(TerminalSessionView)), same(session));
+    // Allow the terminal resize debounce to complete.
+    await tester.pump(const Duration(milliseconds: 250));
+  });
+
+  testWidgets('wide shortcuts retain sticky Ctrl across rotation', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final output = <String>[];
+    final terminal = Terminal()..onOutput = output.add;
+    var exited = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalSessionView(
+            terminal: terminal,
+            onExitFullscreen: () => exited = true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(
+      tester.getCenter(find.text('Esc')).dy,
+      tester.getCenter(find.text('Home')).dy,
+    );
+    await tester.tap(find.text('Ctrl'));
+    tester.view.physicalSize = const Size(360, 720);
+    await tester.pump();
+    terminal.textInput('c');
+    expect(output.last, '\x03');
+    await tester.tap(find.byTooltip('Exit fullscreen'));
+    expect(exited, isTrue);
+  });
+
   testWidgets('terminal detail shows ended state after exit', (tester) async {
     final appState = AppState(client: BackendClient());
     addTearDown(appState.dispose);
@@ -114,6 +221,17 @@ void main() {
     await tester.pump();
 
     expect(find.text(session.title!), findsOneWidget);
+    addTearDown(tester.view.resetViewInsets);
+    final header = find.byType(AppBar);
+    final height = tester.getSize(header).height;
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    expect(tester.getSize(header).height, height - 12);
+    expect(find.textContaining('zellij attach'), findsNothing);
+    tester.view.resetViewInsets();
+    await tester.pump();
+    expect(tester.getSize(header).height, height);
+    expect(find.textContaining('zellij attach'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     await tester.pumpWidget(const SizedBox.shrink());
