@@ -114,6 +114,10 @@ enum BackendOrigin {
   pairingQr,
 }
 
+/// Private builds never start a public relay or discovery client, even
+/// when an older backup contains a public ticket or no relay settings.
+const kPrivateIroh = bool.fromEnvironment('OPENVSMOBILE_PRIVATE_IROH');
+
 /// Transport used to reach a backend. `websocket` is the original host:port
 /// path; `iroh` dials an endpoint ticket and then runs the same JSON-RPC
 /// frames over an Iroh bidirectional stream.

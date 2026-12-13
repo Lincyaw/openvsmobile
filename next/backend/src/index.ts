@@ -186,7 +186,17 @@ async function main(): Promise<void> {
     res.end("not found");
   });
 
-  const wss = new WebSocketServer({ server: httpServer, path: "/rpc" });
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: "/rpc",
+    perMessageDeflate: process.env.OPENVSMOBILE_WS_COMPRESSION === "0" ? false : {
+      threshold: 1024,
+      serverNoContextTakeover: true,
+      clientNoContextTakeover: true,
+      zlibDeflateOptions: { level: 3 },
+      concurrencyLimit: 4,
+    },
+  });
   wss.on("connection", (ws) => {
     new Connection(ws, {
       expectedToken: token,

@@ -266,6 +266,9 @@ class _HomeShellState extends State<HomeShell> {
         ),
       ),
     );
+    if (mounted) {
+      widget.terminalHub.releaseTerminal(target.backendId, target.sessionId);
+    }
   }
 
   Widget _buildAppBarTitle(Workspace? currentWorkspace) {

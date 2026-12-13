@@ -633,6 +633,8 @@ describe("TerminalRegistry hydrate + lazy attach", () => {
       createdAt: 1,
     });
     expect(calls).toHaveLength(0);
+    expect(reg.preview(id)?.detached).toBe(true);
+    expect(calls).toHaveLength(0);
     reg.write(id, Buffer.from("ls\n", "utf8"));
     // Lazy attach fired with the persisted cwd / dimensions; we
     // pinned both so a regression that loses geometry on hydrate

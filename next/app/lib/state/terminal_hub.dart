@@ -2,8 +2,8 @@
 //
 // Files / Plugins / Notifications remain scoped to the active backend via
 // AppState. Terminals are different: they are lightweight, long-lived PTYs
-// that users expect to scan across all saved backend hosts. This hub owns one
-// terminal-only BackendClient per saved backend and groups sessions by host.
+// that users expect to scan across all saved backend hosts. The active backend shares AppState’s connection and terminal
+// model. The hub owns clients only for other saved backends.
 
 import 'dart:async';
 
@@ -100,6 +100,8 @@ class TerminalHub extends ChangeNotifier {
 
   void updateBackends(
     List<BackendTarget> targets, {
+    BackendClient? activeClient,
+    TerminalsNotifier? activeTerminals,
     String? activeBackendId,
     String? deviceId,
   }) {
@@ -119,43 +121,53 @@ class TerminalHub extends ChangeNotifier {
 
     for (final target in wanted) {
       final existing = _controllers[target.id];
-      if (existing == null) {
-        final controller = _BackendTerminalController(
-          target: target,
-          client: _clientFactory(),
-          deviceId: _deviceId,
-          reportError: _reportOperationError,
-          onChanged: _onControllerChanged,
-          onPreviewChanged: _onPreviewChanged,
-        );
-        _controllers[target.id] = controller;
-        unawaited(controller.start());
+      final shared = target.id == activeBackendId ? activeTerminals : null;
+      if (existing != null &&
+          existing.hasSameEndpoint(target) &&
+          existing.shared == (shared != null) &&
+          (shared == null || identical(existing._terminals, shared))) {
+        existing.updateTarget(target, deviceId: _deviceId);
         continue;
       }
-      if (!existing.hasSameEndpoint(target)) {
-        existing.dispose();
-        final controller = _BackendTerminalController(
-          target: target,
-          client: _clientFactory(),
-          deviceId: _deviceId,
-          reportError: _reportOperationError,
-          onChanged: _onControllerChanged,
-          onPreviewChanged: _onPreviewChanged,
-        );
-        _controllers[target.id] = controller;
-        unawaited(controller.start());
-      } else {
-        existing.updateTarget(target, deviceId: _deviceId);
-      }
+      existing?.dispose();
+      final controller = _BackendTerminalController(
+        target: target,
+        client: shared == null ? _clientFactory() : activeClient!,
+        sharedTerminals: shared,
+        deviceId: _deviceId,
+        reportError: _reportOperationError,
+        onChanged: _onControllerChanged,
+        onPreviewChanged: _onPreviewChanged,
+      );
+      _controllers[target.id] = controller;
+      if (!controller.shared) unawaited(controller.start());
     }
     notifyListeners();
   }
 
   void requestReconnectNow() {
     for (final controller in _controllers.values) {
-      controller.requestReconnectNow();
+      if (!controller.shared) controller.requestReconnectNow();
     }
   }
+
+  void setBackground(bool value) {
+    for (final controller in _controllers.values) {
+      controller._terminals.setBackground(value);
+    }
+  }
+
+  bool syncFailed(String backendId, String id) =>
+      _controllers[backendId]?._terminals.syncFailed(id) ?? false;
+
+  bool canInput(String backendId, String id) =>
+      _controllers[backendId]?._terminals.canInput(id) ?? false;
+
+  BackendConnectionState? connectionFor(String backendId) =>
+      _controllers[backendId]?.connectionState;
+
+  void releaseTerminal(String backendId, String id) =>
+      _controllers[backendId]?._terminals.releaseTerminal(id);
 
   Future<void> refreshAll() async {
     await Future.wait([
@@ -362,6 +374,7 @@ class _BackendTerminalController {
   _BackendTerminalController({
     required BackendTarget target,
     required BackendClient client,
+    required TerminalsNotifier? sharedTerminals,
     required String? deviceId,
     required ReportOperationError reportError,
     required VoidCallback onChanged,
@@ -369,6 +382,7 @@ class _BackendTerminalController {
   }) : this._(
          target: target,
          client: client,
+         sharedTerminals: sharedTerminals,
          deviceId: deviceId,
          reportError: reportError,
          onChanged: onChanged,
@@ -378,17 +392,22 @@ class _BackendTerminalController {
   _BackendTerminalController._({
     required this._target,
     required this._client,
+    required TerminalsNotifier? sharedTerminals,
     required this._deviceId,
     required ReportOperationError reportError,
     required this._onChanged,
     required this._onPreviewChanged,
   }) {
-    _terminals = TerminalsNotifier(client: _client, reportError: reportError);
+    shared = sharedTerminals != null;
+    _terminals =
+        sharedTerminals ??
+        TerminalsNotifier(client: _client, reportError: reportError);
     _reportError = reportError;
     _terminals.addListener(_onChanged);
     _terminals.previewVersion.addListener(_onPreviewChanged);
     _client.state.addListener(_onConnectionState);
     _client.lastError.addListener(_onChanged);
+    if (shared) return;
     _notifSub = _client.notifications.listen(_onNotification);
     _configureClient();
   }
@@ -401,6 +420,7 @@ class _BackendTerminalController {
   late final ReportOperationError _reportError;
   late final TerminalsNotifier _terminals;
   StreamSubscription<BackendNotification>? _notifSub;
+  late final bool shared;
   bool _disposed = false;
 
   BackendTarget get target => _target;
@@ -416,7 +436,8 @@ class _BackendTerminalController {
       _target.port == next.port &&
       _target.token == next.token &&
       _target.irohTicket == next.irohTicket &&
-      _target.irohAlpn == next.irohAlpn;
+      _target.irohAlpn == next.irohAlpn &&
+      _target.irohRelay == next.irohRelay;
 
   void updateTarget(BackendTarget next, {String? deviceId}) {
     _target = next;
@@ -440,16 +461,7 @@ class _BackendTerminalController {
       return;
     }
     try {
-      final res =
-          await _client.call('terminal.list', const {}) as Map<String, dynamic>;
-      final sessions = ((res['sessions'] as List?) ?? const [])
-          .cast<Map<String, dynamic>>()
-          .map(TerminalSession.fromJson)
-          .toList();
-      _terminals.setSessions(sessions);
-      for (final session in sessions) {
-        await _terminals.replayHistory(session.id);
-      }
+      await _terminals.refresh();
     } catch (e) {
       if (_client.state.value == BackendConnectionState.connected) {
         debugPrint('TerminalHub.refreshSessions(${_target.name}) failed: $e');
@@ -626,7 +638,7 @@ class _BackendTerminalController {
   }
 
   void _onConnectionState() {
-    if (_client.state.value == BackendConnectionState.connected) {
+    if (!shared && _client.state.value == BackendConnectionState.connected) {
       unawaited(refreshSessions());
     }
     _onChanged();
@@ -636,6 +648,9 @@ class _BackendTerminalController {
     final params = n.params;
     if (params is! Map<String, dynamic>) return;
     switch (n.method) {
+      case BackendNotifications.terminalPreview:
+        _terminals.onPreview(params);
+        break;
       case BackendNotifications.terminalData:
         _terminals.onTerminalData(params);
         break;
@@ -655,13 +670,15 @@ class _BackendTerminalController {
 
   Future<void> dispose() async {
     _disposed = true;
-    await _notifSub?.cancel();
+    final cancelled = _notifSub?.cancel();
     _notifSub = null;
     _terminals.removeListener(_onChanged);
     _terminals.previewVersion.removeListener(_onPreviewChanged);
     _client.state.removeListener(_onConnectionState);
     _client.lastError.removeListener(_onChanged);
+    if (shared) return;
     _terminals.dispose();
+    await cancelled;
     await _client.dispose();
   }
 }

@@ -504,7 +504,9 @@ class _BackendEditorScreenState extends State<BackendEditorScreen> {
       controller: _irohRelayCtrl,
       decoration: const InputDecoration(
         labelText: 'Relay URLs',
-        hintText: 'empty = n0 public relays; "none" = LAN only',
+        hintText: kPrivateIroh
+            ? 'Private relay URL or "none" for LAN only'
+            : 'empty = n0 public relays; "none" = LAN only',
         helperText:
             'Self-hosted relays, comma separated. Set = never contact n0.',
       ),
@@ -530,8 +532,12 @@ List<String> _relayFieldUrls(String text) => text
 @visibleForTesting
 String? validateRelayField(String? text) {
   final raw = (text ?? '').trim();
-  if (raw.isEmpty || raw.toLowerCase() == 'none') return null;
-  for (final url in _relayFieldUrls(raw)) {
+  if (raw.toLowerCase() == 'none' || (raw.isEmpty && !kPrivateIroh)) {
+    return null;
+  }
+  final urls = _relayFieldUrls(raw);
+  if (urls.isEmpty) return 'Enter a relay URL or "none"';
+  for (final url in urls) {
     final uri = Uri.tryParse(url);
     if (uri == null ||
         !(uri.scheme == 'http' || uri.scheme == 'https') ||

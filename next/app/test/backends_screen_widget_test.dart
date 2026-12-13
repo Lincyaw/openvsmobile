@@ -198,6 +198,12 @@ void main() {
       find.widgetWithText(TextFormField, 'Bearer token (not ticket)'),
       'iroh-token',
     );
+    if (kPrivateIroh) {
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Relay URLs'),
+        'https://relay.example.com',
+      );
+    }
     await tester.scrollUntilVisible(
       find.text('Save'),
       200,
@@ -209,6 +215,9 @@ void main() {
     expect(added, isNotNull);
     expect(added!.transport, BackendTransport.iroh);
     expect(added!.irohTicket, 'endpoint-ticket');
+    if (kPrivateIroh) {
+      expect(added!.irohRelay!.relays.single.url, 'https://relay.example.com');
+    }
     expect(added!.token, 'iroh-token');
     expect(capturedMakeActive, isTrue);
   });

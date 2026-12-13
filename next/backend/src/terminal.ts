@@ -82,6 +82,7 @@ export type TerminalDataSink = (
   sessionId: string,
   data: Buffer,
   seqEnd: number,
+  streamId: string,
 ) => void;
 export type TerminalExitSink = (sessionId: string, exitCode: number) => void;
 /// Fired when a zellij-backed terminal's CLIENT exits cleanly but the
@@ -96,7 +97,10 @@ export type TerminalDetachedSink = (sessionId: string) => void;
 /// The buffer never grows beyond `cap` bytes. `seqEnd` (a monotonic counter
 /// of total bytes ever appended) is tracked separately so callers can detect
 /// wrap and align replayed bytes with live notifications.
-class ScrollbackBuffer {
+export class ScrollbackBuffer {
+  readonly streamId = randomUUID();
+  lastDataAt: number | null = null;
+
   private readonly cap: number;
   private readonly data: Buffer;
   // Number of bytes currently stored (≤ cap).
@@ -112,6 +116,7 @@ class ScrollbackBuffer {
   }
 
   public append(chunk: Buffer): number {
+    if (chunk.length) this.lastDataAt = Date.now();
     this.seqEndCounter += chunk.length;
     if (chunk.length === 0) return this.seqEndCounter;
     if (chunk.length >= this.cap) {
@@ -142,17 +147,24 @@ class ScrollbackBuffer {
 
   /// Snapshot of up to `maxBytes` most-recent bytes plus the offset metadata
   /// the client needs to align with live notifications.
-  public snapshot(maxBytes?: number): {
+  public snapshot(maxBytes?: number, streamId?: string, sinceSeq?: number): {
+    mode: "snapshot" | "current" | "replay";
+    streamId: string;
+    lastDataAt: number | null;
     bytes: Buffer;
     scrollbackOffsetEnd: number;
     bytesDropped: number;
     lengthBytes: number;
   } {
     const cap = this.cap;
-    const wantBytes =
+    const available =
       maxBytes === undefined || maxBytes < 0
         ? this.size
         : Math.min(maxBytes, this.size);
+    const missing = this.seqEndCounter - (sinceSeq ?? -1);
+    const incremental = streamId === this.streamId && sinceSeq !== undefined &&
+      missing >= 0 && missing <= available;
+    const wantBytes = incremental ? missing : available;
     const startWithin =
       (this.start + (this.size - wantBytes)) % cap;
     const out = Buffer.alloc(wantBytes);
@@ -162,9 +174,12 @@ class ScrollbackBuffer {
       this.data.copy(out, firstSeg, 0, wantBytes - firstSeg);
     }
     return {
+      mode: incremental ? (missing === 0 ? "current" : "replay") : "snapshot",
+      streamId: this.streamId,
+      lastDataAt: this.lastDataAt,
       bytes: out,
       scrollbackOffsetEnd: this.seqEndCounter,
-      bytesDropped: this.seqEndCounter - wantBytes,
+      bytesDropped: incremental ? 0 : this.seqEndCounter - wantBytes,
       lengthBytes: wantBytes,
     };
   }
@@ -700,8 +715,24 @@ export class TerminalRegistry {
     // that, so we cast the listener payload. Keeping the bytes raw is
     // what makes the scrollback byte-faithful across multibyte UTF-8
     // sequences that straddle read boundaries.
-    (pty.onData as unknown as (l: (d: Buffer) => void) => void)((d) => {
-      const chunk = d;
+    // Collapse bursts within a single event-loop turn. Append immediately
+    // so history always includes the latest offset, even before dispatch.
+    let pending: Buffer[] = [];
+    let pendingBytes = 0;
+    let end = 0;
+    let scheduled: NodeJS.Immediate | undefined;
+    const flush = () => {
+      if (scheduled) clearImmediate(scheduled);
+      scheduled = undefined;
+      if (!pendingBytes) return;
+      const bytes = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
+      pending = [];
+      pendingBytes = 0;
+      if (entry.scrollback === scrollback && this.sessions.get(id) === entry) {
+        this.onData(id, bytes, end, scrollback.streamId);
+      }
+    };
+    (pty.onData as unknown as (l: (d: Buffer) => void) => void)((chunk) => {
       if (chunk.length === 0) {
         // node-pty very rarely produces empty data events; if it does,
         // ScrollbackBuffer.append is a no-op and seqEnd stays put. Don't
@@ -713,10 +744,14 @@ export class TerminalRegistry {
       // Buffer first, then fan out. Order matters: if a brand-new subscriber
       // calls terminal.history concurrently with this data callback, they
       // must not see a chunk in the live stream that isn't yet in scrollback.
-      const seqEnd = scrollback.append(chunk);
-      this.onData(id, chunk, seqEnd);
+      end = scrollback.append(chunk);
+      pending.push(chunk);
+      pendingBytes += chunk.length;
+      if (pendingBytes >= 32 * 1024) flush();
+      else scheduled ??= setImmediate(flush);
     });
     pty.onExit(({ exitCode }) => {
+      flush();
       // detachAll() flips shuttingDown before killing PTYs; the kill
       // triggers this callback asynchronously, and without the guard
       // we'd race and wipe the DB row that the shutdown path
@@ -994,6 +1029,21 @@ export class TerminalRegistry {
     this.sessions.clear();
   }
 
+  /// Read the current tail without attaching or resizing a remote client.
+  public preview(id: string) {
+    const entry = this.sessions.get(id);
+    if (!entry) return null;
+    const snap = entry.scrollback?.snapshot(512);
+    return {
+      sessionId: id,
+      detached: entry.state === "hydrated",
+      streamId: snap?.streamId,
+      seqEnd: snap?.scrollbackOffsetEnd,
+      lastDataAt: snap?.lastDataAt,
+      dataBase64: snap?.bytes.toString("base64"),
+    };
+  }
+
   /// Snapshot of the scrollback buffer for `id`. Throws invalidParams if the
   /// session is unknown — the registry is the authority on liveness.
   ///
@@ -1004,23 +1054,17 @@ export class TerminalRegistry {
   /// blob itself is empty for a freshly-attached terminal — zellij owns
   /// the buffer, not us — but the act of asking is what wakes the
   /// session up.
-  public history(
-    id: string,
-    maxBytes?: number,
-  ): {
-    sessionId: string;
-    scrollbackBase64: string;
-    scrollbackOffsetEnd: number;
-    bytesDropped: number;
-    lengthBytes: number;
-  } {
+  public history(id: string, maxBytes?: number, streamId?: string, sinceSeq?: number) {
     const entry = this.requireSession(id);
     this.lazyAttachIfNeeded(entry);
     // After lazyAttachIfNeeded the entry is `live` and `scrollback` is
     // non-null; the cast keeps that fact in the types.
-    const snap = (entry.scrollback as ScrollbackBuffer).snapshot(maxBytes);
+    const snap = (entry.scrollback as ScrollbackBuffer).snapshot(maxBytes, streamId, sinceSeq);
     return {
       sessionId: id,
+      mode: snap.mode,
+      streamId: snap.streamId,
+      lastDataAt: snap.lastDataAt,
       scrollbackBase64: snap.bytes.toString("base64"),
       scrollbackOffsetEnd: snap.scrollbackOffsetEnd,
       bytesDropped: snap.bytesDropped,

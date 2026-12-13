@@ -46,6 +46,8 @@ void main() {
     appState.debugSeedTerminals(_workspace.id, const [_session]);
 
     await tester.pumpWidget(_wrap(appState, _session.id));
+    expect(find.text('Offline · Input paused'), findsOneWidget);
+    expect(find.text('Ctrl'), findsNothing);
     await tester.pump();
 
     expect(find.byType(TerminalSessionView), findsOneWidget);

@@ -67,6 +67,8 @@ export interface Subscriber {
   /// never call `terminal.subscribe` keep receiving every frame, matching
   /// the prior behavior. Connections that explicitly subscribe to a scoped
   /// set get filtered fan-out per first principle #5.
+  terminalPreviews?: Set<string>;
+  compactTerminalData?: boolean;
   terminalsSubscribed?: true | false | Set<string>;
 }
 
@@ -153,6 +155,7 @@ export class ProcessState {
   /// unset and the real runner kicks in inside `multiplexer.ts`.
   public readonly execRunner: ExecRunner | undefined;
 
+  private readonly previewTimers = new Map<string, NodeJS.Timeout>();
   private readonly subscribers = new Set<Subscriber>();
 
   constructor(opts: ProcessStateOptions = {}) {
@@ -215,17 +218,23 @@ export class ProcessState {
       );
     };
     this.terminals = new TerminalRegistry(
-      (sessionId, data, seqEnd) => {
-        const params = {
-          sessionId,
-          workspaceId: this.workspaceIdForTerminal(sessionId),
-          workspaceRoot: this.terminalWorkspaceRoot(sessionId),
-          dataBase64: data.toString("base64"),
-          seqEnd,
-        };
-        this.broadcast("terminal.data", params, (sub) =>
-          terminalSubscriberMatches(sub, sessionId),
-        );
+      (sessionId, data, seqEnd, streamId) => {
+        let encoded: string | undefined;
+        for (const sub of this.subscribers) {
+          if (!terminalSubscriberMatches(sub, sessionId)) continue;
+          if (sub.terminalPreviews?.has(sessionId)) {
+            this.schedulePreview(sessionId);
+            continue;
+          }
+          sendNotification(sub.ws, "terminal.data", {
+            sessionId, streamId, seqEnd,
+            ...(!sub.compactTerminalData && {
+              workspaceId: this.workspaceIdForTerminal(sessionId),
+              workspaceRoot: this.terminalWorkspaceRoot(sessionId),
+            }),
+            dataBase64: encoded ??= data.toString("base64"),
+          });
+        }
       },
       (sessionId, exitCode) => {
         const params = {
@@ -312,6 +321,18 @@ export class ProcessState {
   /// the process-exit graceful shutdown path.
   public broadcastWorkspaceClosed(id: string): void {
     this.broadcast("workspace.closed", { id });
+  }
+
+  private schedulePreview(id: string): void {
+    if (this.previewTimers.has(id)) return;
+    const timer = setTimeout(() => {
+      this.previewTimers.delete(id);
+      const preview = this.terminals.preview(id);
+      if (!preview || preview.detached) return;
+      this.broadcast("terminal.preview", preview, sub =>
+        terminalSubscriberMatches(sub, id) && sub.terminalPreviews?.has(id) === true);
+    }, 200);
+    this.previewTimers.set(id, timer.unref());
   }
 
   /// Single fan-out helper. Walks the subscriber set and sends `params`
@@ -403,6 +424,8 @@ export class ProcessState {
   /// themselves are not persisted, so wiping the in-memory map is
   /// fine.
   public shutdownAll(): void {
+    for (const timer of this.previewTimers.values()) clearTimeout(timer);
+    this.previewTimers.clear();
     this.terminals.detachAll();
     const ids = this.workspaces.detachAllForShutdown();
     for (const id of ids) {

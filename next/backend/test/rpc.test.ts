@@ -5,7 +5,7 @@
 // no Connection lifecycle. The real workspace model + chokidar still spin up
 // because that's the integration we care about exercising.
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WebSocket } from "ws";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -405,5 +405,55 @@ describe("fs.listDir / fs.readFile contract", () => {
     });
     expect(second.notModified).toBe(true);
     expect(second.contentBase64).toBeUndefined();
+  });
+});
+
+describe("scoped terminal streams", () => {
+  it("sends bounded previews to idle clients and compressed incremental history on demand", async () => {
+    const { gunzipSync } = await import("node:zlib");
+    const { runAuthHandshake } = await import("../src/rpc.js");
+    const ctx = makeContext();
+    ctx.subscriber = { ws: ctx.ws };
+    state.addSubscriber(ctx.subscriber);
+    runAuthHandshake(ctx, {token: "test-token", client: {terminalDelivery: "scoped"}});
+    expect(ctx.subscriber.terminalsSubscribed).toBe(false);
+    const scoped = (method: string, params: unknown) =>
+      dispatch(ctx, {jsonrpc: "2.0", id: 1, method, params});
+    const {sessionId} = await call<{sessionId: string}>("terminal.create", {
+      cwd: repoDir, cols: 80, rows: 24,
+    });
+    try {
+      await scoped("terminal.list", {includePreviews: true, subscribePreviews: true});
+      expect(ctx.subscriber.terminalPreviews?.has(sessionId)).toBe(true);
+      const send = (text: string) => scoped("terminal.write", {
+        sessionId, dataBase64: Buffer.from(text).toString("base64"),
+      });
+      await send("printf '%4096s%s%s\\n' x END_ MARKER\n");
+      await vi.waitFor(() => {
+        const p = sock.notifications("terminal.preview").at(-1)?.params as {dataBase64: string};
+        expect(p).toBeDefined();
+        const tail = Buffer.from(p.dataBase64, "base64");
+        expect(tail.length).toBeLessThanOrEqual(512);
+        expect(tail.toString()).toContain("END_MARKER");
+      }, {timeout: 4000});
+      expect(sock.notifications("terminal.data")).toHaveLength(0);
+      await scoped("terminal.subscribe", {ids:[sessionId]});
+      const history = await scoped("terminal.history", {sessionId, acceptEncoding:"gzip"}) as {
+        streamId: string; scrollbackOffsetEnd: number; encoding: string; scrollbackBase64: string;
+      };
+      expect(history.encoding).toBe("gzip");
+      expect(gunzipSync(Buffer.from(history.scrollbackBase64,"base64")).toString()).toContain("END_MARKER");
+      await send("printf 'SECOND\\n'\n");
+      await vi.waitFor(() => expect(sock.notifications("terminal.data").length).toBeGreaterThan(0));
+      const frame = sock.notifications("terminal.data")[0].params;
+      expect(frame).toHaveProperty("streamId", history.streamId);
+      expect(frame).not.toHaveProperty("workspaceRoot");
+      const delta = await scoped("terminal.history", {
+        sessionId, streamId: history.streamId, sinceSeq: history.scrollbackOffsetEnd,
+      });
+      expect(delta).toHaveProperty("mode", "replay");
+    } finally {
+      state.terminals.dispose(sessionId);
+    }
   });
 });

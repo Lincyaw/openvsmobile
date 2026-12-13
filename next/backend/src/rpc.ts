@@ -12,6 +12,8 @@
 //   5. Method table + handlers.
 //   6. dispatch() + runAuthHandshake() entry points.
 
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import type { WebSocket } from "ws";
 import { listDirAt, readFileAt } from "./workspace.js";
 import type { ProcessState, Subscriber } from "./state.js";
@@ -584,7 +586,21 @@ methods.set("terminal.list", (ctx, params) => {
   if (p.workspaceId === undefined || p.workspaceId === null) {
     // No filter — return every session known to this backend, whether or
     // not its workspaceRoot is currently open as a Workspace instance.
-    return { sessions: ctx.state.listAllTerminals() };
+    const sessions = ctx.state.listAllTerminals();
+    if (p.includePreviews === true) {
+      // Start scoped preview delivery at the snapshot boundary. In particular
+      // an idle session's final output must not be missed before subscribe.
+      if (p.subscribePreviews === true && ctx.subscriber) {
+        const ids = new Set(sessions.map(s => s.id));
+        ctx.subscriber.terminalsSubscribed = ids.size ? ids : false;
+        ctx.subscriber.terminalPreviews = ids;
+      }
+      return {
+        sessions,
+        previews: sessions.map(s => ctx.state.terminals.preview(s.id)),
+      };
+    }
+    return { sessions };
   }
   return {
     sessions: ctx.state.listTerminalsForWorkspace(
@@ -605,6 +621,7 @@ methods.set("terminal.subscribe", (ctx, params) => {
   const sub = requireSubscriber(ctx);
   const p = asBag(params);
   const ids = optionalStringArray(p, "ids");
+  sub.terminalPreviews = new Set(optionalStringArray(p, "previewIds"));
   if (ids === undefined || ids.length === 0) {
     sub.terminalsSubscribed = true;
   } else {
@@ -616,6 +633,7 @@ methods.set("terminal.subscribe", (ctx, params) => {
 methods.set("terminal.unsubscribe", (ctx) => {
   const sub = requireSubscriber(ctx);
   sub.terminalsSubscribed = false;
+  sub.terminalPreviews = undefined;
   return { ok: true };
 });
 
@@ -666,12 +684,22 @@ methods.set("terminal.adoptExternalSession", (ctx, params) => {
   };
 });
 
-methods.set("terminal.history", (ctx, params) => {
+const gzipAsync = promisify(gzip);
+methods.set("terminal.history", async (ctx, params) => {
   const p = asBag(params);
   const sessionId = requireString(p, "sessionId");
   const maxBytes = optionalNonNegativeInt(p, "maxBytes");
   findTerminal(ctx, sessionId);
-  return ctx.state.terminals.history(sessionId, maxBytes);
+  const result = ctx.state.terminals.history(sessionId, maxBytes,
+    optionalString(p, "streamId"), optionalNonNegativeInt(p, "sinceSeq"));
+  // Opt-in payload compression for transports without WebSocket extensions.
+  if (p.acceptEncoding === "gzip" && result.lengthBytes >= 1024) {
+    const compressed = await gzipAsync(Buffer.from(result.scrollbackBase64, "base64"), { level: 3 });
+    if (compressed.length < result.lengthBytes) {
+      return { ...result, encoding: "gzip", scrollbackBase64: compressed.toString("base64") };
+    }
+  }
+  return result;
 });
 
 function findTerminal(
@@ -945,6 +973,10 @@ export function runAuthHandshake(ctx: RpcContext, rawParams: unknown): unknown {
       );
     }
     deviceId = optionalString(clientRaw as ParamBag, "deviceId");
+    if (ctx.subscriber && (clientRaw as ParamBag).terminalDelivery === "scoped") {
+      ctx.subscriber.terminalsSubscribed = false;
+      ctx.subscriber.compactTerminalData = true;
+    }
   }
   ctx.markAuthenticated();
   // markAuthenticated installs the subscriber; bind deviceId after.

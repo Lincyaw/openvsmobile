@@ -270,6 +270,7 @@ class _TerminalTabState extends State<TerminalTab> {
         ),
       ),
     );
+    if (mounted) widget.appState.terminals.releaseTerminal(s.id);
   }
 
   Future<void> _openHubDetail(
@@ -293,6 +294,7 @@ class _TerminalTabState extends State<TerminalTab> {
         ),
       ),
     );
+    if (mounted) hub.releaseTerminal(ref.backendId, ref.sessionId);
   }
 
   Future<void> _openDiscoverSheet() async {

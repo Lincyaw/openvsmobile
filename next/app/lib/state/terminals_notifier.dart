@@ -14,14 +14,13 @@
 //     "subscribe to AppState"; this child is invisible to screens.
 //
 // Session persistence (docs/design/mobile-code-platform.md §5.1): backend
-// PTYs survive client disconnects. On reconnect we fetch each live
-// session's scrollback via `terminal.history` and replay it into a fresh
-// Terminal before resuming live `terminal.data` notifications. Each chunk
-// carries a monotonic `seqEnd` so duplicates queued during the reconnect
-// window are dropped instead of re-rendered.
+// The visible terminal follows a byte stream. Other sessions receive
+// bounded replacement previews. Reconnect restores missing bytes when
+// possible and preserves the last rendered screen while synchronization runs.
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show gzip;
 
 import 'package:flutter/foundation.dart';
 import 'package:xterm/xterm.dart';
@@ -49,15 +48,144 @@ class TerminalsNotifier extends ChangeNotifier {
     required ReportOperationError reportError,
   }) : this._(client, reportError);
 
-  TerminalsNotifier._(this._client, this._reportError);
+  TerminalsNotifier._(this._client, this._reportError) {
+    _client.state.addListener(_onConnection);
+  }
 
-  /// Bumps on every per-session preview-buffer mutation. The Terminal-tab
-  /// session list listens to this for cheap repaints without going through
-  /// AppState's broader notifyListeners cascade (which would rebuild every
-  /// other tab on every PTY byte). Repaints are batched within a frame
-  /// because the ValueNotifier only fires distinct values, but we increment
-  /// per chunk so a test pumping a single frame after one chunk sees the
-  /// update.
+  final _streams = <String, String>{};
+  final _decoders = <String, ByteConversionSink>{};
+  final _syncs = <String, Object>{};
+  final _ready = <String>{};
+  final _failed = <String>{};
+  bool syncFailed(String id) => _failed.contains(id);
+  final _viewing = <String>{};
+  final _sizes = <String, (int, int)>{};
+  final _previewCache = <String, TerminalPreview>{};
+  bool _previews = false;
+  bool _background = false;
+  Timer? _previewTimer;
+
+  void setBackground(bool value) {
+    if (value == _background) return;
+    _background = value;
+    _client.setActivity(background: value);
+    if (!_previews || _viewing.isEmpty || !_client.isConnected) return;
+    refreshTerminalSubscription();
+    for (final id in _viewing) {
+      if (value) {
+        _pause(id);
+      } else if (sessionFor(id)?.detached == false) {
+        unawaited(replayHistory(id));
+      }
+    }
+    notifyListeners();
+  }
+
+  void _pause(String id) {
+    _ready.remove(id);
+    _syncs.remove(id);
+    _backlog.remove(id);
+    _backlogBytes.remove(id);
+    _previewCache.remove(id);
+  }
+
+  bool _disposed = false;
+  int _refreshId = 0;
+
+  bool canInput(String id) =>
+      _client.isConnected && _ready.contains(id) && !_syncs.containsKey(id);
+
+  void _onConnectionReset() {
+    _previewTimer?.cancel();
+    _previewTimer = null;
+    _refreshId++;
+    _syncs.clear();
+    _ready.clear();
+    _failed.clear();
+    _viewing.clear();
+    _client.setActivity(interactive: false);
+  }
+
+  void _onConnection() {
+    if (_client.isConnected) return;
+    _refreshId++;
+    _ready.clear();
+    _failed.clear();
+    _syncs.clear();
+    _backlog.clear();
+    _backlogBytes.clear();
+  }
+
+  Future<void> refresh() async {
+    final request = ++_refreshId;
+    Map<String, dynamic> result;
+    try {
+      result =
+          await _client.call('terminal.list', {
+                'includePreviews': true,
+                'subscribePreviews': true,
+              })
+              as Map<String, dynamic>;
+    } catch (_) {
+      if (request == _refreshId && !_disposed) {
+        _failed.addAll(_viewing.where((id) => !_ready.contains(id)));
+        notifyListeners();
+      }
+      rethrow;
+    }
+    if (request != _refreshId || _disposed) return;
+    final previews = result['previews'] as List?;
+    _previews = previews != null;
+    final detached = <String>{};
+    for (final preview in previews ?? const []) {
+      if (preview is! Map<String, dynamic>) continue;
+      if (preview['detached'] == true) {
+        detached.add(preview['sessionId'] as String);
+      }
+      onPreview(preview);
+    }
+    final sessions = (result['sessions'] as List)
+        .cast<Map<String, dynamic>>()
+        .map(TerminalSession.fromJson)
+        .map((s) => detached.contains(s.id) ? s.copyWith(detached: true) : s)
+        .toList();
+    setSessions(sessions);
+    final ids = sessions.map((s) => s.id).toSet();
+    final targets = _viewing.where(ids.contains).toList();
+    if (!_previews) targets.addAll(ids.difference(_viewing));
+    for (final id in targets) {
+      if (request != _refreshId || _disposed) return;
+      if (_previews &&
+          (_background || !_viewing.contains(id) || detached.contains(id))) {
+        _pause(id);
+        continue;
+      }
+      await replayHistory(id);
+    }
+  }
+
+  void onPreview(Map<String, dynamic> p) {
+    final id = p['sessionId'] as String;
+    final data = p['dataBase64'] as String?;
+    if (data == null) return;
+    _previewBuffer[id] = base64Decode(data);
+    final time = (p['lastDataAt'] as num?)?.toInt();
+    if (time != null) _previewLastDataAt[id] = time;
+    _previewCache.remove(id);
+    _clearDetachedIfSet(id);
+    previewVersion.value++;
+  }
+
+  void releaseTerminal(String id) {
+    if (!_viewing.remove(id)) return;
+    _client.setActivity(interactive: _viewing.isNotEmpty);
+    if (_previews) {
+      _pause(id);
+      if (_client.isConnected) refreshTerminalSubscription();
+    }
+  }
+
+  /// List updates are independent of real-time writes to the visible xterm.
   final ValueNotifier<int> previewVersion = ValueNotifier<int>(0);
 
   // Backend-global terminal session list (mirror of `terminal.list`).
@@ -67,10 +195,7 @@ class TerminalsNotifier extends ChangeNotifier {
   // sessions are backend-global and only carry an optional workspace link.
   String? _focusedTerminalId;
 
-  // Live xterm Terminal objects keyed by sessionId. Created lazily on first
-  // focus (or when we replay history on reconnect) and kept fed by every
-  // terminal.data notification regardless of which workspace is focused —
-  // so background terminals stay live.
+  // Retain the last rendered screen and UTF-8 decoder for incremental resume.
   final Map<String, Terminal> _xterms = {};
 
   // Monotonic generation per sessionId. Bumped whenever the Terminal in
@@ -133,7 +258,9 @@ class TerminalsNotifier extends ChangeNotifier {
     if (existing != null) return existing;
     final t = _buildTerminal(sessionId);
     _xterms[sessionId] = t;
-    _flushBacklog(sessionId, t);
+    if (!_syncs.containsKey(sessionId) && !_viewing.contains(sessionId)) {
+      _flushBacklog(sessionId, t);
+    }
     _restoreAltBufferIfNeeded(sessionId, t);
     DiagLog.instance.log(
       DiagCat.info,
@@ -152,14 +279,19 @@ class TerminalsNotifier extends ChangeNotifier {
   /// (already ANSI-stripped and truncated) and `lastDataAt` (epoch ms,
   /// last byte arrival) for display. `recentText` is non-display context
   /// for lightweight status detection such as agent approval prompts.
-  TerminalPreview previewFor(String sessionId) {
+  TerminalPreview previewFor(String sessionId) =>
+      _previewCache.putIfAbsent(sessionId, () => _readPreview(sessionId));
+
+  TerminalPreview _readPreview(String sessionId) {
     final ts = _previewLastDataAt[sessionId];
     // Prefer the live xterm screen buffer when we have one — full-screen
     // TUIs like zellij / tmux / claude repaint their entire viewport on
     // every frame, so the raw byte stream is just a slurry of cursor
     // positioning + status-bar chrome. The interpreted buffer holds the
     // actual rendered cells, which is what the user sees.
-    final term = _xterms[sessionId];
+    final term = _previews && (_background || !_viewing.contains(sessionId))
+        ? null
+        : _xterms[sessionId];
     if (term != null) {
       final fromBuffer = extractPreviewFromTerminal(term);
       if (fromBuffer != null) {
@@ -185,9 +317,12 @@ class TerminalsNotifier extends ChangeNotifier {
   // ---- Snapshot installation (called from AppState.refreshWorkspaces) ----
 
   /// Replace the cached backend-global session list. Used after a successful
-  /// `terminal.list` RPC during reconnect. Caller is responsible for invoking
-  /// [replayHistory] for each session afterward.
+  /// `terminal.list` RPC. Only visible sessions need a complete screen.
   void setSessions(List<TerminalSession> sessions) {
+    final ids = sessions.map((s) => s.id).toSet();
+    for (final old in _sessions) {
+      if (!ids.contains(old.id)) _forget(old.id);
+    }
     _sessions
       ..clear()
       ..addAll(sessions);
@@ -199,51 +334,105 @@ class TerminalsNotifier extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Replay the backend's scrollback for [sessionId] into a freshly-built
-  /// Terminal. Drops any backlog chunks already covered by the replay (via
-  /// the seqEnd watermark). Tolerant of older backends that don't implement
-  /// `terminal.history`.
+  /// Keep the visible terminal intact until a complete response is available.
+  /// Live frames arriving during resync are buffered and deduplicated by offset.
   Future<void> replayHistory(String sessionId) async {
-    Map<String, dynamic> hist;
+    final elapsed = Stopwatch()..start();
+    final token = Object();
+    _failed.remove(sessionId);
+    _syncs[sessionId] = token;
+    _ready.remove(sessionId);
+    notifyListeners();
+    final stream = _streams[sessionId];
+    final since = _lastWrittenSeq[sessionId];
     try {
-      hist =
+      final hist =
           await _client.call('terminal.history', {
                 'sessionId': sessionId,
                 'maxBytes': kTerminalHistoryReplayMaxBytes,
+                if (_client.usesIroh) 'acceptEncoding': 'gzip',
+                if (stream != null && since != null) ...{
+                  'streamId': stream,
+                  'sinceSeq': since,
+                },
               })
               as Map<String, dynamic>;
-    } catch (_) {
-      // Older backends won't implement terminal.history. Fall back to live-
-      // only rendering — set the watermark to 0 so the dedupe path is a
-      // no-op and every incoming chunk just gets written.
-      _lastWrittenSeq[sessionId] = 0;
-      _xtermGen[sessionId] = (_xtermGen[sessionId] ?? 0) + 1;
-      _xterms[sessionId] = _buildTerminal(sessionId);
-      notifyListeners();
-      return;
+      if (_syncs[sessionId] != token) return;
+      final raw = base64Decode(hist['scrollbackBase64'] as String);
+      final bytes = hist['encoding'] == 'gzip'
+          ? Uint8List.fromList(gzip.decode(raw))
+          : raw;
+      final end = (hist['scrollbackOffsetEnd'] as num).toInt();
+      final nextStream = hist['streamId'] as String?;
+      DiagLog.instance.log(
+        DiagCat.net,
+        'Terminal ${hist['mode'] ?? 'snapshot'} ${raw.length}B / ${bytes.length}B in ${elapsed.elapsedMilliseconds} ms',
+      );
+      final delta = hist['mode'] == 'current' || hist['mode'] == 'replay';
+      if (delta &&
+          (since != end - bytes.length ||
+              stream != nextStream ||
+              !_xterms.containsKey(sessionId))) {
+        throw const FormatException('Discontinuous terminal history');
+      }
+      final pending = _backlog[sessionId];
+      if (pending != null &&
+          pending.isNotEmpty &&
+          pending.first.seqEnd - pending.first.bytes.length > end) {
+        throw const FormatException(
+          'Terminal output exceeded the replay buffer',
+        );
+      }
+      if (!delta) {
+        _decoders.remove(sessionId);
+        _xterms[sessionId] = _buildTerminal(sessionId);
+        _xtermGen[sessionId] = terminalGenerationFor(sessionId) + 1;
+        _previewBuffer.remove(sessionId);
+      }
+      if (nextStream != null) {
+        _streams[sessionId] = nextStream;
+      } else {
+        _streams.remove(sessionId);
+      }
+      final term = _xterms[sessionId]!;
+      if (bytes.isNotEmpty) {
+        _writeBytes(sessionId, term, bytes);
+        _appendPreview(sessionId, bytes, live: false);
+      }
+      final time = (hist['lastDataAt'] as num?)?.toInt();
+      if (time != null) _previewLastDataAt[sessionId] = time;
+      _lastWrittenSeq[sessionId] = end;
+      _flushBacklog(sessionId, term);
+      _restoreAltBufferIfNeeded(sessionId, term);
+      _clearDetachedIfSet(sessionId);
+      _ready.add(sessionId);
+    } catch (e) {
+      if (_syncs[sessionId] != token) return;
+      if (e is BackendRpcException && e.code == -32601) {
+        _flushBacklog(sessionId, terminalFor(sessionId));
+        _ready.add(sessionId);
+      } else if (_client.isConnected) {
+        _failed.add(sessionId);
+        _reportError('Terminal sync failed. Reopen the session to retry.');
+      }
+    } finally {
+      if (_syncs[sessionId] == token) {
+        _syncs.remove(sessionId);
+        _previewCache.remove(sessionId);
+        if (canInput(sessionId)) _sendSize(sessionId);
+        notifyListeners();
+      }
     }
-    final bytes = base64Decode(hist['scrollbackBase64'] as String);
-    final offsetEnd = (hist['scrollbackOffsetEnd'] as num).toInt();
+  }
 
-    final term = _buildTerminal(sessionId);
-    if (bytes.isNotEmpty) {
-      DiagLog.instance.log(
-        DiagCat.info,
-        'replayHistory($sessionId) ${bytes.length}B, offsetEnd=$offsetEnd',
-      );
-      term.write(utf8.decode(bytes, allowMalformed: true));
-      DiagLog.instance.log(
-        DiagCat.info,
-        'replayHistory($sessionId) done → alt=${term.isUsingAltBuffer}',
-      );
-      _appendPreview(sessionId, Uint8List.fromList(bytes));
-    }
-    _xterms[sessionId] = term;
-    _xtermGen[sessionId] = (_xtermGen[sessionId] ?? 0) + 1;
-    _lastWrittenSeq[sessionId] = offsetEnd;
-    _flushBacklog(sessionId, term);
-    _restoreAltBufferIfNeeded(sessionId, term);
-    notifyListeners();
+  void _writeBytes(String id, Terminal term, Uint8List bytes) {
+    final decoder = _decoders.putIfAbsent(
+      id,
+      () => const Utf8Decoder(allowMalformed: true).startChunkedConversion(
+        StringConversionSink.fromStringSink(_TerminalSink(term)),
+      ),
+    );
+    decoder.add(bytes);
   }
 
   /// Tell the backend which terminal ids this connection cares about. The
@@ -262,7 +451,15 @@ class TerminalsNotifier extends ChangeNotifier {
     // explicit subscribe-ALL (legacy compatibility). We want "subscribe to
     // exactly my zero sessions" in that case, so map empty → unsubscribe.
     final method = ids.isEmpty ? 'terminal.unsubscribe' : 'terminal.subscribe';
-    final params = ids.isEmpty ? <String, dynamic>{} : {'ids': ids};
+    final params = ids.isEmpty
+        ? <String, dynamic>{}
+        : {
+            'ids': ids,
+            if (_previews)
+              'previewIds': ids
+                  .where((id) => _background || !_viewing.contains(id))
+                  .toList(),
+          };
     _client.call(method, params).catchError((Object e) {
       if (e is BackendRpcException &&
           e.code == -1 &&
@@ -294,6 +491,7 @@ class TerminalsNotifier extends ChangeNotifier {
       _focusedTerminalId = session.id;
       // Fresh session — no history to fetch.
       _lastWrittenSeq[session.id] = 0;
+      _ready.add(session.id);
       refreshTerminalSubscription();
       notifyListeners();
       return session;
@@ -340,6 +538,7 @@ class TerminalsNotifier extends ChangeNotifier {
       _sessions.add(session);
       _focusedTerminalId = session.id;
       _lastWrittenSeq[session.id] = 0;
+      _ready.add(session.id);
       refreshTerminalSubscription();
       notifyListeners();
       return session;
@@ -415,6 +614,13 @@ class TerminalsNotifier extends ChangeNotifier {
   void focusTerminal(String sessionId) {
     if (!_sessions.any((s) => s.id == sessionId)) return;
     _focusedTerminalId = sessionId;
+    _viewing.add(sessionId);
+    _client.setActivity(interactive: true);
+    _previewCache.remove(sessionId);
+    if (_client.isConnected && !_background) {
+      refreshTerminalSubscription();
+      unawaited(replayHistory(sessionId));
+    }
     notifyListeners();
   }
 
@@ -422,12 +628,29 @@ class TerminalsNotifier extends ChangeNotifier {
 
   void onTerminalData(Map<String, dynamic> p) {
     final sessionId = p['sessionId'] as String;
-    final dataB64 = p['dataBase64'] as String;
-    final bytes = Uint8List.fromList(base64Decode(dataB64));
-    _appendPreview(sessionId, bytes);
+    if (_previews && (_background || !_viewing.contains(sessionId))) return;
+    final bytes = base64Decode(p['dataBase64'] as String);
+    final stream = p['streamId'] as String?;
+    if (stream != null) {
+      final previous = _streams[sessionId];
+      if (previous != null && previous != stream) {
+        _resetStream(sessionId);
+        if (_viewing.contains(sessionId) && !_syncs.containsKey(sessionId)) {
+          unawaited(replayHistory(sessionId));
+        }
+      }
+      _streams[sessionId] = stream;
+    }
     // First data after a detach means the lazy-reattach succeeded.
     // Clear the flag so the chip stops showing "(detached)".
-    _clearDetachedIfSet(sessionId);
+    final wasDetached =
+        !_ready.contains(sessionId) && sessionFor(sessionId)?.detached == true;
+    if (wasDetached) {
+      _clearDetachedIfSet(sessionId);
+      if (_viewing.contains(sessionId) && !_syncs.containsKey(sessionId)) {
+        unawaited(replayHistory(sessionId));
+      }
+    }
     // seqEnd is required by the post-P1.5 backend. Older backends without it
     // will emit null/undefined; we tolerate that by falling back to a running
     // counter derived from chunk length so dedupe still does *something*
@@ -439,7 +662,17 @@ class TerminalsNotifier extends ChangeNotifier {
             bytes.length);
 
     final term = _xterms[sessionId];
-    if (term != null) {
+    final last = _lastWrittenSeq[sessionId];
+    if (_viewing.contains(sessionId) &&
+        canInput(sessionId) &&
+        last != null &&
+        seqEnd - bytes.length > last) {
+      // A missing control sequence can change all subsequent screen updates.
+      unawaited(replayHistory(sessionId));
+    }
+    if (term != null &&
+        !_syncs.containsKey(sessionId) &&
+        (_ready.contains(sessionId) || !_viewing.contains(sessionId))) {
       final lastSeq = _lastWrittenSeq[sessionId] ?? 0;
       if (seqEnd <= lastSeq) {
         // Already rendered as part of a history replay. Drop.
@@ -453,15 +686,13 @@ class TerminalsNotifier extends ChangeNotifier {
         toWrite = bytes.sublist(skip);
       }
       if (toWrite.isNotEmpty) {
-        final decoded = utf8.decode(toWrite, allowMalformed: true);
-        // Surface mouse / alt-buffer DEC private-mode toggles before they
-        // mutate the Terminal, so a trace shows mouseMode drift in order.
-        sniffDecModes(decoded);
-        term.write(decoded);
+        _writeBytes(sessionId, term, toWrite);
+        _appendPreview(sessionId, toWrite);
       }
       _lastWrittenSeq[sessionId] = seqEnd;
       return;
     }
+    if (!_syncs.containsKey(sessionId)) _appendPreview(sessionId, bytes);
     // No Terminal yet — buffer with the seqEnd attached so we can dedupe on flush.
     final list = _backlog.putIfAbsent(sessionId, () => <_BacklogChunk>[]);
     list.add(_BacklogChunk(bytes: bytes, seqEnd: seqEnd));
@@ -485,13 +716,22 @@ class TerminalsNotifier extends ChangeNotifier {
     }
   }
 
-  /// Handler for the backend's `terminal.detached` push. Mark the matching
-  /// session's chip as detached without pruning it — the user's next
-  /// interaction (write/resize/history) triggers the backend's lazy
-  /// reattach, which clears the flag via the first `terminal.data`.
+  /// New PTY attachments start a new byte stream, even for the same session.
+  void _resetStream(String sessionId) {
+    _streams.remove(sessionId);
+    _decoders.remove(sessionId);
+    _lastWrittenSeq.remove(sessionId);
+    _backlog.remove(sessionId);
+    _backlogBytes.remove(sessionId);
+  }
+
   void onTerminalDetached(Map<String, dynamic> p) {
     final sessionId = p['sessionId'] as String?;
     if (sessionId == null) return;
+    _syncs.remove(sessionId);
+    _ready.remove(sessionId);
+    _failed.remove(sessionId);
+    _resetStream(sessionId);
     for (var i = 0; i < _sessions.length; i++) {
       if (_sessions[i].id == sessionId && !_sessions[i].detached) {
         _sessions[i] = _sessions[i].copyWith(detached: true);
@@ -528,16 +768,25 @@ class TerminalsNotifier extends ChangeNotifier {
     if (changed) notifyListeners();
   }
 
+  void _forget(String id) {
+    _resetStream(id);
+    _resizeTimers.remove(id)?.cancel();
+    _sizes.remove(id);
+    _syncs.remove(id);
+    _ready.remove(id);
+    _failed.remove(id);
+    _viewing.remove(id);
+    _client.setActivity(interactive: _viewing.isNotEmpty);
+    _xterms.remove(id);
+    _xtermGen.remove(id);
+    _previewBuffer.remove(id);
+    _previewLastDataAt.remove(id);
+    _previewCache.remove(id);
+  }
+
   void onTerminalExit(Map<String, dynamic> p) {
     final sessionId = p['sessionId'] as String;
-    _resizeTimers.remove(sessionId)?.cancel();
-    _xterms.remove(sessionId);
-    _xtermGen.remove(sessionId);
-    _lastWrittenSeq.remove(sessionId);
-    _backlog.remove(sessionId);
-    _backlogBytes.remove(sessionId);
-    _previewBuffer.remove(sessionId);
-    _previewLastDataAt.remove(sessionId);
+    _forget(sessionId);
     _sessions.removeWhere((t) => t.id == sessionId);
     if (_focusedTerminalId == sessionId) {
       _focusedTerminalId = _sessions.isNotEmpty ? _sessions.first.id : null;
@@ -576,6 +825,12 @@ class TerminalsNotifier extends ChangeNotifier {
   /// for transient reconnects: those keep last-known state visible until the
   /// same backend resynchronizes.
   void clearAll() {
+    _onConnectionReset();
+    _previews = false;
+    _streams.clear();
+    _decoders.clear();
+    _sizes.clear();
+    _previewCache.clear();
     for (final t in _resizeTimers.values) {
       t.cancel();
     }
@@ -608,42 +863,74 @@ class TerminalsNotifier extends ChangeNotifier {
         );
       }
     });
-    t.onOutput = (data) {
-      // Fire-and-forget. If the socket dropped between callback and send,
-      // the call future rejects with "not connected"; we swallow it here
-      // because the connection banner is the user-visible signal and the
-      // unhandled rejection would otherwise spam the log.
+    // xterm emits one callback per wheel tick. Combine a synchronous burst
+    // without delaying ordinary keys or letting it cross a connection epoch.
+    final burst = StringBuffer();
+    int? epoch;
+    void send(String data) {
+      if (!canInput(sessionId) || _xterms[sessionId] != t) return;
       _client
           .call('terminal.write', {
             'sessionId': sessionId,
             'dataBase64': base64Encode(utf8.encode(data)),
           })
           .catchError((Object e) {
-            // A dropped scroll/keystroke: the user sees "nothing happened".
             DiagLog.instance.log(
               DiagCat.error,
-              'write dropped (${data.length}B): $e',
+              'Terminal input unconfirmed: $e',
             );
-            debugPrint('terminal.write($sessionId) failed: $e');
           });
+    }
+
+    void flush() {
+      if (burst.isEmpty) return;
+      final data = burst.toString();
+      burst.clear();
+      if (epoch == _client.connectionEpoch) send(data);
+    }
+
+    t.onOutput = (data) {
+      if (!canInput(sessionId) || _xterms[sessionId] != t) return;
+      if (data.startsWith('\x1b[<6') ||
+          data == '\x1b[A' ||
+          data == '\x1b[B' ||
+          data == '\x1bOA' ||
+          data == '\x1bOB') {
+        if (burst.isEmpty) {
+          epoch = _client.connectionEpoch;
+          scheduleMicrotask(flush);
+        }
+        burst.write(data);
+        return;
+      }
+      flush();
+      send(data);
     };
     t.onResize = (w, h, _, _) {
-      DiagLog.instance.log(DiagCat.resize, 'resize → ${w}x$h (cols x rows)');
-      _resizeTimers[sessionId]?.cancel();
+      if (_xterms[sessionId] != t) return;
+      _sizes[sessionId] = (w, h);
+      _resizeTimers.remove(sessionId)?.cancel();
       _resizeTimers[sessionId] = Timer(const Duration(milliseconds: 200), () {
         _resizeTimers.remove(sessionId);
-        _client
-            .call('terminal.resize', {
-              'sessionId': sessionId,
-              'cols': w,
-              'rows': h,
-            })
-            .catchError((Object e) {
-              debugPrint('terminal.resize($sessionId) failed: $e');
-            });
+        _sendSize(sessionId);
       });
     };
     return t;
+  }
+
+  void _sendSize(String id) {
+    if (!canInput(id) || _resizeTimers.containsKey(id)) return;
+    final size = _sizes.remove(id);
+    if (size == null) return;
+    _client
+        .call('terminal.resize', {
+          'sessionId': id,
+          'cols': size.$1,
+          'rows': size.$2,
+        })
+        .catchError((Object e) {
+          debugPrint('terminal.resize failed: $e');
+        });
   }
 
   /// Zellij-backed sessions run in the alt buffer, but a reconnect
@@ -674,16 +961,16 @@ class TerminalsNotifier extends ChangeNotifier {
     int newLast = lastSeq;
     for (final chunk in pending) {
       // Whole chunk already covered by history.
-      if (chunk.seqEnd <= lastSeq) continue;
+      if (chunk.seqEnd <= newLast) continue;
       final chunkSeqStart = chunk.seqEnd - chunk.bytes.length;
       Uint8List bytes = chunk.bytes;
-      if (chunkSeqStart < lastSeq) {
+      if (chunkSeqStart < newLast) {
         // Partial overlap — keep only the tail past the watermark.
-        final skip = lastSeq - chunkSeqStart;
+        final skip = newLast - chunkSeqStart;
         bytes = chunk.bytes.sublist(skip);
       }
       if (bytes.isNotEmpty) {
-        term.write(utf8.decode(bytes, allowMalformed: true));
+        _writeBytes(sessionId, term, bytes);
       }
       newLast = chunk.seqEnd;
     }
@@ -695,24 +982,29 @@ class TerminalsNotifier extends ChangeNotifier {
   /// repaint. Kept separate from the xterm write path because preview
   /// updates fan out to a dedicated listenable — they must not piggyback on
   /// the broader AppState notify cascade.
-  void _appendPreview(String sessionId, Uint8List bytes) {
+  void _appendPreview(String sessionId, Uint8List bytes, {bool live = true}) {
     if (bytes.isEmpty) return;
     final existing = _previewBuffer[sessionId];
-    Uint8List merged;
-    if (existing == null || existing.isEmpty) {
-      merged = bytes;
-    } else {
-      final combined = Uint8List(existing.length + bytes.length)
-        ..setRange(0, existing.length, existing)
-        ..setRange(existing.length, existing.length + bytes.length, bytes);
-      merged = combined;
+    final take = bytes.length.clamp(0, _previewBufferCap);
+    final keep = (existing?.length ?? 0).clamp(0, _previewBufferCap - take);
+    final merged = Uint8List(keep + take);
+    if (existing != null) {
+      merged.setRange(0, keep, existing, existing.length - keep);
     }
-    if (merged.length > _previewBufferCap) {
-      merged = merged.sublist(merged.length - _previewBufferCap);
-    }
+    merged.setRange(keep, merged.length, bytes, bytes.length - take);
     _previewBuffer[sessionId] = merged;
-    _previewLastDataAt[sessionId] = DateTime.now().millisecondsSinceEpoch;
-    previewVersion.value = previewVersion.value + 1;
+    _previewCache.remove(sessionId);
+    if (live) {
+      _previewLastDataAt[sessionId] = DateTime.now().millisecondsSinceEpoch;
+    }
+    if (_viewing.contains(sessionId) && live) {
+      _previewTimer ??= Timer(const Duration(milliseconds: 150), () {
+        _previewTimer = null;
+        previewVersion.value++;
+      });
+    } else {
+      previewVersion.value++;
+    }
   }
 
   /// Test seam: feed bytes through the preview pipeline without involving
@@ -726,6 +1018,9 @@ class TerminalsNotifier extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _client.state.removeListener(_onConnection);
+    _onConnectionReset();
     for (final t in _resizeTimers.values) {
       t.cancel();
     }
@@ -895,4 +1190,22 @@ class _BacklogChunk {
   final Uint8List bytes;
   final int seqEnd;
   const _BacklogChunk({required this.bytes, required this.seqEnd});
+}
+
+class _TerminalSink implements StringSink {
+  _TerminalSink(this.terminal);
+  final Terminal terminal;
+  @override
+  void writeCharCode(int charCode) => write(String.fromCharCode(charCode));
+  @override
+  void writeAll(Iterable<dynamic> objects, [String separator = '']) =>
+      write(objects.join(separator));
+  @override
+  void writeln([Object? obj = '']) => write('$obj\n');
+  @override
+  void write(Object? obj) {
+    final text = obj.toString();
+    sniffDecModes(text);
+    terminal.write(text);
+  }
 }

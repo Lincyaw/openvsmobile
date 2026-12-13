@@ -4,7 +4,7 @@
 //   configure(host, port, token) — remember settings.
 //   start()                      — open + keep reopening until userDisconnect().
 //   userDisconnect()             — stop and never auto-reconnect.
-//   call(method, params)         — JSON-RPC request; queued during reconnect.
+//   call(method, params)         — JSON-RPC request; only safe reads queue during reconnect.
 //
 // Resilience model:
 //   * Auto-reconnect with exponential backoff [1, 2, 4, 8, 16, 30, 30, …] s,
@@ -14,13 +14,14 @@
 //   * App-lifecycle aware: external code can call [requestReconnectNow] when
 //     the app comes back to the foreground.
 //   * Heartbeat: `system.ping` every 25 s; force-close after 10 s of silence.
-//   * Outbound queue: requests issued while transitioning queue for 15 s.
+//   * Outbound queue: only safe reads may wait for reconnection.
 //
 // The state machine is intentionally explicit so the UI can render the
 // "Connecting…" banner without false-positive red errors on transient drops.
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -36,6 +37,7 @@ import 'version.dart';
 /// docs/conventions.md §2 (Single source of truth: AppState).
 class BackendNotifications {
   BackendNotifications._();
+  static const String terminalPreview = 'terminal.preview';
   static const String terminalData = 'terminal.data';
   static const String terminalExit = 'terminal.exit';
   static const String terminalDetached = 'terminal.detached';
@@ -132,6 +134,9 @@ class BackendClientTiming {
   /// How long a queued call sits hoping for a reconnect before failing
   /// with "connection unavailable".
   final Duration queueBudget;
+  final Duration connectTimeout;
+  final Duration handshakeTimeout;
+  final Duration rpcTimeout;
 
   /// Reconnect backoff schedule, capped at the last entry.
   final List<Duration> backoff;
@@ -139,6 +144,9 @@ class BackendClientTiming {
   const BackendClientTiming({
     this.heartbeatInterval = const Duration(seconds: 25),
     this.heartbeatGrace = const Duration(seconds: 10),
+    this.connectTimeout = const Duration(seconds: 12),
+    this.handshakeTimeout = const Duration(seconds: 8),
+    this.rpcTimeout = const Duration(seconds: 45),
     this.queueBudget = const Duration(seconds: 15),
     this.backoff = const [
       Duration(seconds: 1),
@@ -202,7 +210,22 @@ class BackendClient {
 
   // --- Heartbeat state ---
   Timer? _heartbeatTimer;
-  Timer? _heartbeatTimeout;
+  int _epoch = 0;
+  bool _probing = false;
+  bool _interactive = false;
+  bool _background = false;
+  final _random = math.Random();
+  bool get usesIroh => _transport == BackendTransport.iroh;
+  int get connectionEpoch => _epoch;
+
+  void setActivity({bool? interactive, bool? background}) {
+    final previous = (_interactive, _background);
+    _interactive = interactive ?? _interactive;
+    _background = background ?? _background;
+    if (previous != (_interactive, _background) && isConnected) {
+      _startHeartbeat();
+    }
+  }
 
   // --- Outbound queue ---
   final List<_QueuedCall> _queue = [];
@@ -243,13 +266,18 @@ class BackendClient {
 
   /// Begin (or restart) the auto-reconnect loop. Idempotent.
   Future<void> start() async {
+    if (!_userStop) return;
     _userStop = false;
+    final epoch = ++_epoch;
     _backoffStep = 0;
     // Subscribe to connectivity once.
     _connectivitySub ??= _probe.changes.listen(_onConnectivity);
     try {
-      _online = await _probe.isOnline();
+      final online = await _probe.isOnline();
+      if (_epoch != epoch) return;
+      _online = online;
     } catch (_) {
+      if (_epoch != epoch) return;
       _online = true; // fail open
     }
     if (!_online) {
@@ -266,7 +294,7 @@ class BackendClient {
     _cancelReconnect();
     _stopHeartbeat();
     _drainQueue('user disconnected');
-    await _closeSocket();
+    _closeSocket();
     defaultCwd = '';
     serverVersion = '';
     state.value = BackendConnectionState.disconnected;
@@ -281,7 +309,8 @@ class BackendClient {
       _probeConnectedSocket();
       return;
     }
-    if (state.value == BackendConnectionState.connecting) {
+    if (state.value == BackendConnectionState.failed ||
+        state.value == BackendConnectionState.connecting) {
       return;
     }
     if (!_online) {
@@ -293,16 +322,24 @@ class BackendClient {
     unawaited(_attemptConnect(reset: true));
   }
 
-  void _probeConnectedSocket() {
-    _rawCall('system.ping', const {})
-        .timeout(_resumeProbeTimeout())
-        .then((_) {
-          // The connection is alive; stay connected.
-        })
-        .catchError((Object e) {
-          lastError.value = 'resume ping failed: $e';
-          _dropSocketAndReconnect();
-        });
+  Future<void> _probeConnectedSocket({Duration? grace}) async {
+    if (_probing || !isConnected) return;
+    final epoch = _epoch;
+    _probing = true;
+    final elapsed = Stopwatch()..start();
+    try {
+      await _rawCall('system.ping', const {}, grace ?? _resumeProbeTimeout());
+      DiagLog.instance.log(
+        DiagCat.net,
+        'RTT ${elapsed.elapsedMilliseconds} ms',
+      );
+    } catch (e) {
+      if (_epoch != epoch) return;
+      lastError.value = 'heartbeat failed: $e';
+      _onSocketGone();
+    } finally {
+      if (_epoch == epoch) _probing = false;
+    }
   }
 
   Duration _resumeProbeTimeout() {
@@ -317,11 +354,15 @@ class BackendClient {
       // Lose link → park in waitingForNetwork until it comes back.
       _cancelReconnect();
       _stopHeartbeat();
-      // Don't fail pending calls yet — within their budget they may survive
-      // a quick blip.
+      _closeSocket();
       if (state.value != BackendConnectionState.failed) {
         state.value = BackendConnectionState.waitingForNetwork;
       }
+      return;
+    }
+    if (isConnected) {
+      // A Wi-Fi to cellular handoff may never report an offline state.
+      unawaited(_probeConnectedSocket());
       return;
     }
     // Online again. If we're not already connected/connecting, reconnect ASAP.
@@ -336,11 +377,22 @@ class BackendClient {
   Future<void> _attemptConnect({required bool reset}) async {
     if (_userStop) return;
     final host = _host, port = _port, token = _token;
+    if (kPrivateIroh &&
+        _transport == BackendTransport.iroh &&
+        (_irohRelay == null || _irohRelay!.isN0)) {
+      const message =
+          'Public Iroh discovery is disabled. Pair again using the private relay QR code.';
+      lastError.value = message;
+      _drainQueue(message);
+      state.value = BackendConnectionState.failed;
+      return;
+    }
     if (token == null) {
       state.value = BackendConnectionState.failed;
       lastError.value = 'no settings configured';
       return;
     }
+    _cancelReconnect();
     if (reset) {
       // First attempt in a (re)start sequence.
       state.value =
@@ -352,33 +404,49 @@ class BackendClient {
                 : state.value);
     }
 
-    _RpcSocket ch;
+    final previous = _channel;
+    if (previous != null) _closeSocket();
+    final epoch = ++_epoch;
+    bool stale() => epoch != _epoch || _userStop;
     try {
-      ch = await _openSocket(host: host, port: port);
-      await ch.ready;
+      final opening = _openSocket(host: host, port: port);
+      // Native Iroh dials can finish after a timeout or a backend switch.
+      unawaited(
+        opening.then<void>((socket) {
+          if (stale()) _release(socket);
+        }, onError: (Object _) {}),
+      );
+      final ch = await opening.timeout(_timing.connectTimeout);
+      if (stale()) return;
+      _channel = ch;
+      await ch.ready.timeout(_timing.connectTimeout);
+      if (stale()) return;
+      _sub = ch.stream.listen(
+        (raw) {
+          if (!stale()) _onMessage(raw);
+        },
+        onError: (Object e) {
+          if (stale()) return;
+          lastError.value = 'socket error: $e';
+          _onSocketGone();
+        },
+        onDone: () {
+          if (!stale()) _onSocketGone();
+        },
+        cancelOnError: true,
+      );
     } catch (e) {
+      if (stale()) return;
       lastError.value = 'connect failed: $e';
+      _closeSocket();
       _scheduleReconnect();
       return;
     }
 
-    _channel = ch;
-    _sub = ch.stream.listen(
-      _onMessage,
-      onError: (Object e) {
-        lastError.value = 'socket error: $e';
-        DiagLog.instance.log(DiagCat.error, 'socket error → $e');
-        _onSocketGone();
-      },
-      onDone: () {
-        _onSocketGone();
-      },
-      cancelOnError: true,
-    );
-
     try {
       final clientInfo = <String, dynamic>{
         'name': 'openvsmobile-flutter',
+        'terminalDelivery': 'scoped',
         // `version` mirrors the kBackendVersion constant so it stays in
         // lockstep with the release tag; no second source of truth.
         'version': kBackendVersion,
@@ -396,27 +464,31 @@ class BackendClient {
                 'token': token,
                 'protocolVersion': '1.0',
                 'client': clientInfo,
-              })
+              }, _timing.handshakeTimeout)
               as Map<String, dynamic>;
+      if (stale()) return;
       final cwd = hsResult['defaultCwd'];
       defaultCwd = cwd is String ? cwd : '/';
       final version = hsResult['serverVersion'];
       serverVersion = version is String ? version : '';
     } on BackendRpcException catch (e) {
+      if (stale()) return;
       // Auth failure is permanent — user has to fix settings.
       if (e.code == kRpcUnauthorized) {
         lastError.value = 'auth failed: ${e.message}';
-        await _closeSocket();
+        _closeSocket();
+        _drainQueue('auth failed');
         state.value = BackendConnectionState.failed;
         return;
       }
       lastError.value = 'handshake error: ${e.message}';
-      await _closeSocket();
+      _closeSocket();
       _scheduleReconnect();
       return;
     } catch (e) {
+      if (stale()) return;
       lastError.value = 'handshake failed: $e';
-      await _closeSocket();
+      _closeSocket();
       _scheduleReconnect();
       return;
     }
@@ -453,13 +525,8 @@ class BackendClient {
   }
 
   void _onSocketGone() {
-    _stopHeartbeat();
-    final hadChannel = _channel != null;
-    _sub?.cancel();
-    _sub = null;
-    _channel = null;
-    // Fail pending requests that aren't in the resumable queue.
-    _failPending('connection dropped');
+    if (_channel == null) return;
+    _closeSocket();
     if (_userStop) {
       state.value = BackendConnectionState.disconnected;
       return;
@@ -467,7 +534,7 @@ class BackendClient {
     if (state.value == BackendConnectionState.failed) {
       return;
     }
-    if (!hadChannel) return;
+
     if (lastError.value == null || lastError.value!.isEmpty) {
       lastError.value = 'socket closed';
     }
@@ -490,7 +557,14 @@ class BackendClient {
     final delay = backoff[_backoffStep.clamp(0, backoff.length - 1)];
     _backoffStep++;
     state.value = BackendConnectionState.reconnecting;
-    _reconnectTimer = Timer(delay, () {
+    final jitter = Duration(
+      milliseconds: _random.nextInt(delay.inMilliseconds ~/ 5 + 1),
+    );
+    DiagLog.instance.log(
+      DiagCat.net,
+      'Reconnect #$_backoffStep in ${(delay - jitter).inMilliseconds} ms',
+    );
+    _reconnectTimer = Timer(delay - jitter, () {
       unawaited(_attemptConnect(reset: false));
     });
   }
@@ -504,69 +578,46 @@ class BackendClient {
 
   void _startHeartbeat() {
     _stopHeartbeat();
-    _heartbeatTimer = Timer.periodic(_timing.heartbeatInterval, (_) {
-      if (state.value != BackendConnectionState.connected) return;
-      _heartbeatTimeout = Timer(_timing.heartbeatGrace, () {
-        // No pong → force-close. _onSocketGone runs and starts backoff.
-        lastError.value = 'heartbeat timeout';
-        _dropSocketAndReconnect();
-      });
-      _rawCall('system.ping', const {})
-          .then((_) {
-            _heartbeatTimeout?.cancel();
-            _heartbeatTimeout = null;
-          })
-          .catchError((Object _) {
-            _heartbeatTimeout?.cancel();
-            _heartbeatTimeout = null;
-            // A send-side failure may happen before the stream's onDone/onError
-            // callback runs. Drive the reconnect path directly so we never get
-            // stuck in connected-with-no-channel.
-            _dropSocketAndReconnect();
-          });
+    final fast = _interactive && !_background;
+    final interval = _background
+        ? const Duration(seconds: 45)
+        : fast
+        ? const Duration(seconds: 5)
+        : _timing.heartbeatInterval;
+    _heartbeatTimer = Timer.periodic(interval, (_) {
+      unawaited(
+        _probeConnectedSocket(
+          grace: fast ? const Duration(seconds: 3) : _timing.heartbeatGrace,
+        ),
+      );
     });
-  }
-
-  void _dropSocketAndReconnect() {
-    final ch = _channel;
-    if (ch == null) {
-      _stopHeartbeat();
-      _failPending('connection dropped');
-      if (_userStop) {
-        state.value = BackendConnectionState.disconnected;
-        return;
-      }
-      if (state.value == BackendConnectionState.failed) return;
-      if (!_online) {
-        state.value = BackendConnectionState.waitingForNetwork;
-        return;
-      }
-      _scheduleReconnect();
-      return;
-    }
-    _onSocketGone();
-    unawaited(ch.sink.close(ws_status.normalClosure).catchError((_) {}));
   }
 
   void _stopHeartbeat() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
-    _heartbeatTimeout?.cancel();
-    _heartbeatTimeout = null;
   }
 
-  // ---- Outbound queue ----
+  // Unknown methods may have side effects. Never replay input or mutations.
+  static const _resumableReads = {
+    'fs.readFile',
+    'fs.listDir',
+    'git.log',
+    'git.diff',
+    'git.status',
+    'workspace.list',
+    'workspace.current',
+    'workspace.findFiles',
+  };
 
-  /// JSON-RPC call. Behaviour by state:
-  ///   connected             — sent immediately.
-  ///   connecting/reconnecting/waitingForNetwork — queued up to 15 s.
-  ///   disconnected/failed   — rejected synchronously.
   Future<dynamic> call(String method, [Map<String, dynamic>? params]) {
     final s = state.value;
     if (s == BackendConnectionState.connected) {
       return _rawCall(method, params);
     }
-    if (s == BackendConnectionState.disconnected ||
+    if (!_resumableReads.contains(method) ||
+        _queue.length >= 128 ||
+        s == BackendConnectionState.disconnected ||
         s == BackendConnectionState.failed) {
       return Future.error(BackendRpcException(-1, 'not connected'));
     }
@@ -614,7 +665,11 @@ class BackendClient {
 
   // ---- Wire send/recv ----
 
-  Future<dynamic> _rawCall(String method, [Map<String, dynamic>? params]) {
+  Future<dynamic> _rawCall(
+    String method, [
+    Map<String, dynamic>? params,
+    Duration? timeout,
+  ]) {
     final ch = _channel;
     if (ch == null) {
       return Future.error(BackendRpcException(-1, 'not connected'));
@@ -634,23 +689,31 @@ class BackendClient {
       _pending.remove(id);
       return Future.error(BackendRpcException(-1, 'send failed: $e'));
     }
-    return completer.future;
+    return completer.future.timeout(
+      timeout ?? _timing.rpcTimeout,
+      onTimeout: () {
+        _pending.remove(id);
+        throw BackendRpcException(-1, '$method timed out');
+      },
+    );
   }
 
-  Future<void> _closeSocket() async {
-    try {
-      await _sub?.cancel();
-    } catch (_) {
-      // Already closed — cancel() on a finished subscription is a no-op
-      // but the underlying transport may still throw on a torn socket.
-    }
+  void _release(_RpcSocket socket) {
+    unawaited(socket.sink.close(ws_status.normalClosure).catchError((_) {}));
+  }
+
+  // Invalidate callbacks synchronously. A slow WebSocket close handshake
+  // must never block recovery or clear a replacement connection.
+  void _closeSocket() {
+    ++_epoch;
+    _probing = false;
+    _stopHeartbeat();
+    final sub = _sub;
+    final ch = _channel;
     _sub = null;
-    try {
-      await _channel?.sink.close(ws_status.normalClosure);
-    } catch (_) {
-      // Already closed (peer dropped, error path, race with _onSocketGone).
-    }
     _channel = null;
+    unawaited(sub?.cancel().catchError((_) {}));
+    if (ch != null) _release(ch);
     _failPending('socket closed');
   }
 
@@ -874,7 +937,7 @@ class _IrohRpcSink implements _RpcSink {
   void add(Object? data) {
     unawaited(
       _socket.send(data.toString()).catchError((Object e) {
-        _socket._controller.addError(e);
+        if (!_socket._closed) _socket._controller.addError(e);
       }),
     );
   }

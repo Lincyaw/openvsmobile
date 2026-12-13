@@ -6,6 +6,61 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mobilecode/backend_client.dart';
 
 void main() {
+  test('only safe reads may wait for a new connection', () async {
+    final client = BackendClient();
+    addTearDown(client.dispose);
+    client.state.value = BackendConnectionState.waitingForNetwork;
+    for (final method in [
+      'terminal.write',
+      'terminal.create',
+      'terminal.dispose',
+      'terminal.resize',
+      'plugin.invokeCommand',
+    ]) {
+      await expectLater(
+        client.call(method).timeout(const Duration(milliseconds: 100)),
+        throwsA(isA<BackendRpcException>()),
+      );
+    }
+  });
+
+  test(
+    'a silent handshake times out and a replacement socket authenticates',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var attempts = 0;
+      final sub = server.listen((request) async {
+        final socket = await WebSocketTransformer.upgrade(request);
+        socket.listen((raw) {
+          final frame = jsonDecode(raw as String) as Map;
+          if (frame['method'] == 'auth.handshake' && ++attempts > 1) {
+            socket.add(
+              jsonEncode({'jsonrpc': '2.0', 'id': frame['id'], 'result': {}}),
+            );
+          }
+        });
+      });
+      final client = BackendClient(
+        timing: const BackendClientTiming(
+          handshakeTimeout: Duration(milliseconds: 100),
+          backoff: [Duration(milliseconds: 10)],
+        ),
+      );
+      addTearDown(() async {
+        await client.dispose();
+        await sub.cancel();
+        await server.close(force: true);
+      });
+      client.configure(host: '127.0.0.1', port: server.port, token: 'test');
+      await client.start();
+      await _waitUntil(
+        () => client.isConnected,
+        timeout: const Duration(seconds: 3),
+      );
+      expect(attempts, 2);
+    },
+  );
+
   test('heartbeat timeout reconnects instead of wedging connected', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     var handshakes = 0;

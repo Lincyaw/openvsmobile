@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 
 import '../app_state.dart';
+import '../backend_client.dart';
 import '../services/terminal_gesture_host.dart';
 import '../settings_store.dart';
 import '../state/terminal_hub.dart';
@@ -61,6 +62,17 @@ class TerminalDetailScreen extends StatelessWidget {
         final session = hub == null
             ? appState!.terminalSessionFor(sessionId)
             : hub.sessionFor(bid!, sessionId)?.session;
+        final connected =
+            (hub == null
+                ? appState!.connectionState
+                : hub.connectionFor(bid!)) ==
+            BackendConnectionState.connected;
+        final ready = hub == null
+            ? appState!.terminals.canInput(sessionId)
+            : hub.canInput(bid!, sessionId);
+        final failed = hub == null
+            ? appState!.terminals.syncFailed(sessionId)
+            : hub.syncFailed(bid!, sessionId);
         final externalName = session?.externalSessionId;
         final canOpenFiles = session?.workspaceRoot != null;
         return Scaffold(
@@ -109,6 +121,15 @@ class TerminalDetailScreen extends StatelessWidget {
               : TerminalSessionView(
                   key: ValueKey('$sessionId#$generation'),
                   terminal: terminal,
+                  pausedReason: ready
+                      ? null
+                      : !connected
+                      ? 'Offline · Input paused'
+                      : failed
+                      ? 'Sync failed · Reopen to retry'
+                      : session?.detached == true
+                      ? 'Detached · Reopen to attach'
+                      : 'Syncing · Input paused',
                   settingsStore: settingsStore,
                 ),
         );
@@ -160,10 +181,12 @@ class _TerminalEndedView extends StatelessWidget {
 /// the outer Scaffold.
 class TerminalSessionView extends StatefulWidget {
   final Terminal terminal;
+  final String? pausedReason;
   final SettingsStore? settingsStore;
   const TerminalSessionView({
     super.key,
     required this.terminal,
+    this.pausedReason,
     this.settingsStore,
   });
 
@@ -220,6 +243,10 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
   @override
   void didUpdateWidget(covariant TerminalSessionView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.pausedReason != null && oldWidget.pausedReason == null) {
+      _ctrlArmed = _altArmed = false;
+      _terminalFocus.unfocus();
+    }
     if (oldWidget.settingsStore != widget.settingsStore) {
       _loadTerminalPrefs();
     }
@@ -274,6 +301,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
   }
 
   void _requestTerminalKeyboard() {
+    if (widget.pausedReason != null) return;
     _terminalFocus.requestFocus();
     _terminalViewKey.currentState?.requestKeyboard();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -308,6 +336,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
   /// (DA, DSR). All of those are escape sequences, so anything starting
   /// with ESC passes through untouched and leaves the modifier armed.
   void _onOutputProxy(String data) {
+    if (widget.pausedReason != null) return;
     final armed = _ctrlArmed || _altArmed;
     if (!armed ||
         _modifiersApplied ||
@@ -410,6 +439,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
               scrollController: _scrollback,
               focusNode: _terminalFocus,
               autofocus: false,
+              readOnly: widget.pausedReason != null,
               backgroundOpacity: 1.0,
               // simulateScroll stays off — our host emits the right key
               // / wheel events itself; leaving xterm's simulation
@@ -424,15 +454,26 @@ class _TerminalSessionViewState extends State<TerminalSessionView>
             ),
           ),
         ),
-        _KeyToolbar(
-          ctrlArmed: _ctrlArmed,
-          altArmed: _altArmed,
-          keyboardVisible: _keyboardVisible,
-          onCtrl: _toggleCtrl,
-          onAlt: _toggleAlt,
-          onKey: _sendKey,
-          onKeyboard: _toggleKeyboard,
-        ),
+        if (widget.pausedReason case final message?)
+          SafeArea(
+            top: false,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              color: Theme.of(context).colorScheme.secondaryContainer,
+              child: Text(message, textAlign: TextAlign.center),
+            ),
+          )
+        else
+          _KeyToolbar(
+            ctrlArmed: _ctrlArmed,
+            altArmed: _altArmed,
+            keyboardVisible: _keyboardVisible,
+            onCtrl: _toggleCtrl,
+            onAlt: _toggleAlt,
+            onKey: _sendKey,
+            onKeyboard: _toggleKeyboard,
+          ),
       ],
     );
   }

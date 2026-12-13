@@ -165,6 +165,8 @@ class _MobileCodeAppState extends State<MobileCodeApp>
     appState.addListener(_onAppStateForWorkspaceTracking);
     _terminalHub.updateBackends(
       state.backends,
+      activeClient: _client,
+      activeTerminals: appState.terminals,
       activeBackendId: state.activeBackendId,
       deviceId: did,
     );
@@ -400,6 +402,9 @@ class _MobileCodeAppState extends State<MobileCodeApp>
         ),
       ),
     );
+    if (mounted) {
+      _terminalHub.releaseTerminal(target.backendId, target.sessionId);
+    }
   }
 
   Future<void> _openFilesForBackendTerminalSession(
@@ -432,16 +437,29 @@ class _MobileCodeAppState extends State<MobileCodeApp>
 
   // ---- Backends list mutations ----
 
-  /// Persist [_state] and reflect it locally. Pure write — no client touch.
-  Future<void> _persistState(AppPersistedState next) async {
+  /// Rebind the shared connection after clearing state from the old backend.
+  Future<void> _persistState(
+    AppPersistedState next, {
+    bool restart = false,
+  }) async {
     await _settingsStore.saveAppState(next);
+    if (!mounted) return;
+    final reconnect = restart || _state.activeBackendId != next.activeBackendId;
+    final ordinal = reconnect ? _beginBackendSession() : _backendSessionOrdinal;
+    if (reconnect) {
+      // Never expose the previous target's live model under the new identity.
+      await _disconnectAndResetForBackendSession();
+      if (!mounted || ordinal != _backendSessionOrdinal) return;
+    }
     _terminalHub.updateBackends(
       next.backends,
+      activeClient: _client,
+      activeTerminals: _appState?.terminals,
       activeBackendId: next.activeBackendId,
       deviceId: _deviceId,
     );
-    if (!mounted) return;
     setState(() => _state = next);
+    if (reconnect) await _startActiveClient(ordinal);
   }
 
   /// Replace (or insert) [target] into the backends list. When [makeActive]
@@ -468,11 +486,10 @@ class _MobileCodeAppState extends State<MobileCodeApp>
       backends: next,
       activeBackendId: newActiveId,
     );
-    await _persistState(newState);
-    if (!reconnect) return;
-    if (newActiveId == target.id) {
-      await _restartClientForActive();
-    }
+    await _persistState(
+      newState,
+      restart: reconnect && newActiveId == target.id,
+    );
   }
 
   Future<void> _addBackend(
@@ -506,22 +523,12 @@ class _MobileCodeAppState extends State<MobileCodeApp>
       clearActiveBackendId: newActive == null,
     );
     await _persistState(newState);
-    if (wasActive) {
-      if (newActive == null) {
-        _beginBackendSession();
-        await _disconnectAndResetForBackendSession();
-        await _fgService.stop();
-      } else {
-        await _restartClientForActive();
-      }
-    }
   }
 
   Future<void> _switchBackend(String id) async {
     if (id == _state.activeBackendId) return;
     final newState = _state.copyWith(activeBackendId: id);
     await _persistState(newState);
-    await _restartClientForActive();
   }
 
   Future<bool> _exportBackendBackup() async {
@@ -532,18 +539,14 @@ class _MobileCodeAppState extends State<MobileCodeApp>
     final imported = await _backendBackupService.importBackends();
     if (imported == null) return null;
     final next = normalizeBackendBackupState(imported);
-    await _persistState(next);
-    await _restartClientForActive();
+    await _persistState(next, restart: true);
     return next.backends.length;
   }
 
-  /// Tear down and reopen the client against the active backend. Also
-  /// schedules the post-connect "reopen lastWorkspaceId" pass.
-  Future<void> _restartClientForActive() async {
+  Future<void> _startActiveClient(int sessionOrdinal) async {
     final active = _state.activeBackend;
-    final sessionOrdinal = _beginBackendSession();
-    await _disconnectAndResetForBackendSession();
     await _fgService.stop();
+    if (!mounted || sessionOrdinal != _backendSessionOrdinal) return;
     if (active == null || !active.isComplete) return;
     _client.configure(
       host: active.host,
@@ -557,6 +560,7 @@ class _MobileCodeAppState extends State<MobileCodeApp>
     );
     _scheduleOpenLastWorkspaceWhenConnected(active, sessionOrdinal);
     await _client.start();
+    if (!mounted || sessionOrdinal != _backendSessionOrdinal) return;
     await _maybeStartForegroundService();
   }
 
@@ -586,6 +590,10 @@ class _MobileCodeAppState extends State<MobileCodeApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.resumed) {
+      _terminalHub.setBackground(state == AppLifecycleState.paused);
+    }
     if (state == AppLifecycleState.resumed) {
       _client.requestReconnectNow();
       _terminalHub.requestReconnectNow();
@@ -604,8 +612,8 @@ class _MobileCodeAppState extends State<MobileCodeApp>
     unawaited(_trayNotifSub?.cancel());
     _trayNotifSub = null;
     _appState?.removeListener(_onAppStateForWorkspaceTracking);
-    _appState?.dispose();
     _terminalHub.dispose();
+    _appState?.dispose();
     _client.state.removeListener(_logConnectionState);
     _client.lastError.removeListener(_logConnectionError);
     _client.dispose();

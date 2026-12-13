@@ -85,6 +85,13 @@ To override the port: `PORT=8123 pnpm run dev`.
 
 ### Iroh remote transport
 
+To prevent automatic n0 discovery on Android, build the APK with
+`--dart-define=OPENVSMOBILE_PRIVATE_IROH=true`. Configure the backend with
+`OPENVSMOBILE_IROH_RELAY_URLS` for a private relay or
+`OPENVSMOBILE_IROH_RELAY_MODE=disabled` for direct connections only.
+Scan a fresh pairing QR after changing the backend configuration. The private
+build refuses Iroh targets with missing or n0 settings before dialing.
+
 For a one-command private relay, run `python3 next/backend/pkg/relay.py --domain relay.example.com --email ops@example.com` from the repository root. See [relay setup](../docs/iroh-relay.md#one-command-setup) for prerequisites and backend configuration.
 
 Iroh is the default remote transport. The backend also keeps the WebSocket
@@ -267,8 +274,9 @@ Frontend → Backend:
 | `terminal.write`      | `{ sessionId, dataBase64 }` → `{}` |
 | `terminal.resize`     | `{ sessionId, cols, rows }` → `{}` |
 | `terminal.dispose`    | `{ sessionId }` → `{}` |
-| `terminal.list`       | `{ workspaceId? }` → `{ sessions }` |
-| `terminal.history`    | `{ sessionId, maxBytes? }` → `{ sessionId, scrollbackBase64, scrollbackOffsetEnd, bytesDropped, lengthBytes }`. Returns the most-recent up-to-`maxBytes` bytes from the per-session scrollback (default cap 1 MiB, override via `OPENVSMOBILE_SCROLLBACK_BYTES`). `scrollbackOffsetEnd` is the running `seqEnd` at the moment the snapshot was assembled; the returned bytes cover `[scrollbackOffsetEnd - lengthBytes, scrollbackOffsetEnd)`. `bytesDropped` is non-zero once the buffer has wrapped. |
+| `terminal.list` | `{ workspaceId?, includePreviews?, subscribePreviews? }` → `{ sessions, previews? }`. Global lists can include 512-byte tails and detached flags without spawning PTYs. Setting both options installs the preview subscription at the snapshot boundary. |
+| `terminal.subscribe` | `{ ids?, previewIds? }` selects the session scope. Members of `previewIds` receive coalesced tails instead of full output. Lifecycle events reach both modes. |
+| `terminal.history` | `{ sessionId, maxBytes?, streamId?, sinceSeq?, acceptEncoding? }` → `{ sessionId, streamId, mode, scrollbackBase64, scrollbackOffsetEnd, bytesDropped, lengthBytes, lastDataAt, encoding? }`. Offsets count uncompressed bytes. A matching stream returns `current` (empty) or `replay` (missing bytes). A new stream, a gap outside the ring or a delta larger than the requested limit returns a bounded `snapshot`. With `acceptEncoding: "gzip"`, a smaller compressed payload is marked `encoding: "gzip"`. |
 | `terminal.listExternalSessions` | `{}` → `{ sessions: { name, status: "active"\|"exited", adopted: boolean }[] }`. Enumerates zellij sessions the backend can see via `zellij list-sessions` (NOT just `ovsm-`-prefixed ones — sessions the user spawned manually from a desktop terminal are listed too). Returns `[]` on hosts where the boot probe reported `kind: "none"`. The probe looks for `zellij` on the service PATH first and then in `~/.cargo/bin`, `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `/snap/bin`, because `systemd --user` / launchd PATHs omit user-level installs; a hit outside PATH is prepended and logged at boot. `adopted: true` flags sessions already bound to a terminal in any active workspace's registry; the discovery sheet renders those disabled so a single session can't be double-attached. |
 | `terminal.adoptExternalSession` | `{ workspaceId, sessionName, cols, rows, cwd? }` → `{ sessionId, workspaceId }`. Spawns `zellij attach --create <sessionName>` against an existing zellij session (typically one surfaced by `terminal.listExternalSessions`), creating a terminal chip in `workspaceId` that observes it. Unlike `terminal.create` the session name is the caller-supplied string, NOT auto-generated — that's the whole point of adoption: preserving whatever name zellij already knows. Refuses with `-32602` when `sessionName` is already adopted by any workspace. Conservative session-name filter rejects characters outside `[A-Za-z0-9._-]` (the kernel call doesn't go through a shell, but we still keep argv hygiene tight). |
 | `notification.subscribe`     | `{}` → `{ ok: true }`. Per-connection toggle; fan-out skips unsubscribed connections. |
@@ -295,7 +303,8 @@ Backend → Frontend (notifications):
 
 | Method              | Params |
 |---------------------|--------|
-| `terminal.data`     | `{ sessionId, workspaceId, dataBase64, seqEnd }`. `seqEnd` is a per-session monotonic byte offset at the *end* of this chunk; clients use it to drop duplicates after a `terminal.history` replay. |
+| `terminal.data` | `{ sessionId, streamId, dataBase64, seqEnd, workspaceId?, workspaceRoot? }`. Each PTY attachment has a new stream ID. Deduplicate by byte offset within that stream. Clients with `client.terminalDelivery: "scoped"` at handshake opt out of default fan-out and repeated workspace metadata. |
+| `terminal.preview` | `{ sessionId, streamId, seqEnd, dataBase64, lastDataAt, detached }`. A replacement tail, coalesced over 200 ms after output. |
 | `terminal.exit`     | `{ sessionId, workspaceId, exitCode }` |
 | `terminal.detached` | `{ sessionId, workspaceId }`. Fires when a zellij-backed terminal's CLIENT exited cleanly but the underlying SERVER session is still alive (typical `Ctrl-O d` detach). The chip is demoted to the hydrated state — `pty` torn down, scrollback dropped — but the row stays on disk and the next write/resize/history spawns a fresh `zellij attach`. `workspaceId` may be `null` if the owning workspace was closed while the post-exit `zellij list-sessions` probe was in flight. |
 | `workspace.closed`  | `{ id }` — broadcast to every subscriber when a workspace is closed (user-initiated or on backend shutdown). |
@@ -428,16 +437,18 @@ screen.
   pre-stage a recently-opened workspace before the user explicitly
   switches to it.
 - **`system.ping`** — application-layer heartbeat. The Flutter client
-  sends one every 25 s while connected; a missing pong within 10 s
-  triggers a force-close and the always-on reconnect path. Servers may
+  uses a 5 s interval with a 3 s deadline during terminal interaction,
+  25 s / 10 s elsewhere in the foreground and 45 s / 10 s in the
+  background. A network handoff or resume probes the connection. Servers may
   treat `now` as opaque (it's a timestamp for debugging, not used for
   drift correction).
 - **Session persistence (process-level state).** Backend state is
   process-global. Workspaces and PTYs survive client disconnects;
   closing the transport detaches the subscriber but disposes nothing.
-  On reconnect the client calls `workspace.list` → `terminal.list` →
-  `terminal.history` for each session before writing live data, so the
-  terminal view picks up exactly where the user left off. Scrollback is
+  On reconnect, workspace and terminal synchronization start independently.
+  The active backend shares one connection and terminal model with the hub.
+  The app restores open terminals by stream and offset, requesting at most
+  512 KiB each. Other sessions use previews. The server ring is
   bounded at 1 MiB per session by default (override with
   `OPENVSMOBILE_SCROLLBACK_BYTES`). See
   [`docs/design/mobile-code-platform.md`](../docs/design/mobile-code-platform.md)
@@ -502,11 +513,14 @@ The acceptance steps from the brief have been exercised:
     losing all links parks the client in `waitingForNetwork`;
     regaining a link triggers an immediate reconnect.
   - On `AppLifecycleState.resumed` we short-circuit the backoff.
-  - Application-layer heartbeat (`system.ping` every 25 s, 10 s
-    timeout) catches silent NAT/carrier drops.
-  - Requests issued during a transient state are queued for up to
-    15 s; terminal writes are dropped instead of queued because a
-    stale sessionId after reconnect wouldn't make sense.
+  - Retry delays include up to 20% downward jitter. Dial and handshake
+    deadlines are 12 s and 8 s. Other RPCs default to 45 s.
+  - At most 128 allowlisted read requests wait up to 15 s for connectivity.
+    Terminal input and mutations never enter the offline queue. A write
+    interrupted after sending has an unknown outcome.
+  - WebSocket peers can negotiate per-message deflate for messages of at
+    least 1 KiB. Set `OPENVSMOBILE_WS_COMPRESSION=0` to disable it. The
+    Iroh client opts into gzip for terminal history only.
 
 ### Command-line client
 

@@ -2,10 +2,34 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobilecode/screens/backend_editor_screen.dart';
+import 'package:mobilecode/backend_client.dart';
 import 'package:mobilecode/services/backend_pairing.dart';
 import 'package:mobilecode/settings_store.dart';
 
 void main() {
+  if (kPrivateIroh) {
+    test(
+      'private builds reject legacy and n0 targets before dialing',
+      () async {
+        for (final settings in [null, IrohRelaySettings.n0]) {
+          final client = BackendClient();
+          addTearDown(client.dispose);
+          client.configure(
+            host: '',
+            port: 0,
+            token: 'test',
+            transport: BackendTransport.iroh,
+            irohTicket: 'old-ticket',
+            irohRelay: settings,
+          );
+          await client.start();
+          expect(client.state.value, BackendConnectionState.failed);
+          expect(client.lastError.value, contains('private relay'));
+        }
+      },
+    );
+  }
+
   group('IrohRelaySettings.fromJson', () {
     test('absent or malformed falls back to null (= n0)', () {
       expect(IrohRelaySettings.fromJson(null), isNull);
@@ -128,7 +152,8 @@ void main() {
     });
 
     test('validator rejects non-http URLs', () {
-      expect(validateRelayField(''), isNull);
+      expect(validateRelayField(''), kPrivateIroh ? isNotNull : isNull);
+      expect(validateRelayField(' , '), isNotNull);
       expect(validateRelayField('none'), isNull);
       expect(validateRelayField('https://relay.corp'), isNull);
       expect(validateRelayField('relay.corp'), isNotNull);

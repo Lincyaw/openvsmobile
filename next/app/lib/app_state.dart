@@ -48,6 +48,7 @@ class AppState extends ChangeNotifier {
   /// Used by the notification system for multi-device read sync.
   final String deviceId;
   late final TerminalsNotifier _terminals;
+  TerminalsNotifier get terminals => _terminals;
   late final WorkspacesModel _workspacesModel;
   late final NotificationsModel _notifications;
   late final AgentHooksModel _agentHooks;
@@ -361,13 +362,14 @@ class AppState extends ChangeNotifier {
     _connectionState = s;
     if (s == BackendConnectionState.connected) {
       _offline = false;
-      // Re-fetch workspace + terminal state. With persistent backend state
-      // the workspaces and sessions are still there; refreshWorkspaces will
-      // replay each session's scrollback so the UI shows continuity. The
-      // per-workspace subscribe inside that call carries `sinceVersion`, so
-      // a journal replay reconciles the existing decoration map instead of
-      // discarding it.
-      unawaited(refreshWorkspaces());
+      // Workspace and terminal recovery are independent. Start both before
+      // either has to wait for a round trip.
+      unawaited(refreshWorkspaces(includeTerminals: false));
+      unawaited(
+        refreshTerminals().catchError((Object e) {
+          debugPrint('Terminal sync failed: $e');
+        }),
+      );
       // (Re)subscribe to notifications and pull exactly one cold-start
       // snapshot when the local model is empty. This keeps reconnects from
       // wiping the last-known feed (first principle #4), while avoiding the
@@ -384,13 +386,6 @@ class AppState extends ChangeNotifier {
         unawaited(_plugins.subscribe());
       }
       unawaited(_uiPanels.subscribe());
-      // Pin this connection's terminal fan-out scope to our known session
-      // set (empty → unsubscribe) so a peer client's PTY data does not
-      // leak into us. refreshWorkspaces() will refresh this again once it
-      // adopts each workspace's session list, but asserting it here
-      // narrows the window where we'd otherwise sit on the backend's
-      // legacy implicit-subscribe-all default.
-      _terminals.refreshTerminalSubscription();
       notifyListeners();
       return;
     }
@@ -423,6 +418,9 @@ class AppState extends ChangeNotifier {
     final params = n.params;
     if (params is! Map<String, dynamic>) return;
     switch (n.method) {
+      case BackendNotifications.terminalPreview:
+        _terminals.onPreview(params);
+        break;
       case BackendNotifications.terminalData:
         _terminals.onTerminalData(params);
         break;
@@ -555,7 +553,7 @@ class AppState extends ChangeNotifier {
   /// clear everything when the state transition lands). Any other failure
   /// is a real problem — a malformed reply, a server-side throw, an
   /// unexpected exception — and surfaces via `lastOperationError`.
-  Future<void> refreshWorkspaces() async {
+  Future<void> refreshWorkspaces({bool includeTerminals = true}) async {
     try {
       final res = await client.call('workspace.list') as Map<String, dynamic>;
       _active = (res['active'] as List)
@@ -579,7 +577,7 @@ class AppState extends ChangeNotifier {
       for (final w in _active) {
         unawaited(_workspacesModel.subscribe(w.id));
       }
-      await refreshTerminals();
+      if (includeTerminals) await refreshTerminals();
       notifyListeners();
     } catch (e) {
       // Discriminate: mid-call socket drop vs. real RPC failure.
@@ -663,26 +661,7 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Re-fetch the backend-global terminal registry and replay each session's
-  /// scrollback. Terminal sessions are weakly linked to workspaces via
-  /// workspaceRoot metadata; the list itself is not workspace-scoped.
-  Future<void> refreshTerminals() async {
-    final tres =
-        await client.call('terminal.list', const {}) as Map<String, dynamic>;
-    final sessions = (tres['sessions'] as List)
-        .cast<Map<String, dynamic>>()
-        .map(TerminalSession.fromJson)
-        .toList();
-    _terminals.setSessions(sessions);
-    // Replay each session's scrollback. Order matters: we must finish the
-    // replay (and set the seq watermark) BEFORE any live terminal.data
-    // notifications race in. Notifications observed while the call is in
-    // flight land in the backlog (because no Terminal exists yet for that
-    // sid) and get drained when we finally install the Terminal.
-    for (final s in sessions) {
-      await _terminals.replayHistory(s.id);
-    }
-  }
+  Future<void> refreshTerminals() => _terminals.refresh();
 
   Future<void> activateWorkspace(String id) async {
     try {
