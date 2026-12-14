@@ -90,7 +90,10 @@ it is either deferred or assigned to a plugin.
    selection; selection becomes a structured context object that any
    plugin can consume.
 4. **Terminal** — local PTY with ANSI rendering. Touch-friendly key
-   bars, gestures for ctrl/tab/esc, paste from clipboard.
+   bars, gestures for ctrl/tab/esc, paste from clipboard. The terminal can
+   preview a user-started loopback HTTP or HTTPS server in a separate browser view.
+   The browser has no plugin SDK or native bridge. Closing a preview leaves
+   the terminal and server running. See the [terminal web preview](../../next/examples/terminal-web/README.md).
 5. **Auth / pairing** — bearer-token pairing between Flutter client and
    backend; QR-code first-run flow.
 6. **Plugin loader and IPC** — discover installed plugins, spawn their

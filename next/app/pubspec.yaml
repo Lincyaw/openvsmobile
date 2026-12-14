@@ -95,6 +95,7 @@ dependencies:
   # Backend pairing QR scanner. The QR payload is parsed locally into a
   # BackendTarget; no network call happens during scanning.
   mobile_scanner: ^7.2.0
+  webview_flutter: ^4.14.1
 
 dev_dependencies:
   flutter_test:

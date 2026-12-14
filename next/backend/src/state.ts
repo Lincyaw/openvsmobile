@@ -12,6 +12,7 @@
 //
 // See docs/design/mobile-code-platform.md §5.1.
 
+import type { TerminalWebPreview } from "./terminalWebPreview.js";
 import type { WebSocket } from "ws";
 import { sendNotification } from "./rpc.js";
 import { WorkspaceRegistry } from "./workspace.js";
@@ -57,6 +58,7 @@ export interface Subscriber {
   notificationDeviceId?: string;
   notificationsSubscribed?: boolean;
   pluginsSubscribed?: boolean;
+  webPreview?: TerminalWebPreview;
   /// Per-connection terminal subscription. `true` (or unset, see default
   /// below) means subscribe-all — every `terminal.data` / `terminal.exit`
   /// fans out to this peer. An explicit `terminal.subscribe(ids: string[])`
@@ -300,6 +302,8 @@ export class ProcessState {
   }
 
   public removeSubscriber(s: Subscriber): void {
+    s.webPreview?.close();
+    s.webPreview = undefined;
     this.subscribers.delete(s);
     // Auto-unsubscribe this ws from every workspace's resident model so we
     // don't leak entries that point at a dead WebSocket.

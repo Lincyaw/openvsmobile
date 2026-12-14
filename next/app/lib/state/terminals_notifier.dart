@@ -28,6 +28,7 @@ import 'package:xterm/xterm.dart';
 import '../backend_client.dart';
 import '../models.dart';
 import '../services/diag_log.dart';
+import '../services/web_panel.dart';
 import '../services/terminal_diag.dart';
 
 /// Keep `terminal.history` responses under the 1 MiB Iroh text-frame cap after
@@ -96,6 +97,7 @@ class TerminalsNotifier extends ChangeNotifier {
       _client.isConnected && _ready.contains(id) && !_syncs.containsKey(id);
 
   void _onConnectionReset() {
+    _web?.close();
     _previewTimer?.cancel();
     _previewTimer = null;
     _refreshId++;
@@ -106,8 +108,35 @@ class TerminalsNotifier extends ChangeNotifier {
     _client.setActivity(interactive: false);
   }
 
+  WebPanel? _web;
+
+  WebPanel createWebPanel(String sessionId) {
+    _web?.close();
+    final panel = WebPanel(sessionId, _client.call);
+    _web = panel;
+    final sub = _client.notifications.listen((event) {
+      if (event.method == 'terminal.web.data' ||
+          event.method == 'terminal.web.closed') {
+        panel.onPush(event.method, event.params as Map<String, dynamic>);
+      }
+    });
+    panel.onClose = () {
+      unawaited(sub.cancel());
+      if (identical(_web, panel)) _web = null;
+    };
+    return panel;
+  }
+
   void _onConnection() {
-    if (_client.isConnected) return;
+    if (_client.isConnected) {
+      unawaited(
+        _web?.reconnect().catchError((Object _) {
+          _reportError('Could not reconnect the web preview.');
+        }),
+      );
+      return;
+    }
+    _web?.disconnected();
     _refreshId++;
     _ready.clear();
     _failed.clear();

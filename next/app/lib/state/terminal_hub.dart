@@ -13,6 +13,7 @@ import 'package:xterm/xterm.dart';
 import '../backend_client.dart';
 import '../models.dart';
 import '../settings_store.dart';
+import '../services/web_panel.dart';
 import 'terminals_notifier.dart';
 
 typedef TerminalHubClientFactory = BackendClient Function();
@@ -201,6 +202,9 @@ class TerminalHub extends ChangeNotifier {
     if (controller == null || session == null) return null;
     return BackendTerminalSession(backend: controller.target, session: session);
   }
+
+  WebPanel? createWebPanel(String backendId, String sessionId) =>
+      _controllers[backendId]?._terminals.createWebPanel(sessionId);
 
   void focusTerminal(String backendId, String sessionId) {
     _controllers[backendId]?.focusTerminal(sessionId);

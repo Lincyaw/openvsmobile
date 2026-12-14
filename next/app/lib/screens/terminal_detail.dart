@@ -20,6 +20,7 @@ import '../settings_store.dart';
 import '../state/terminal_hub.dart';
 import '../ui/app_tokens.dart';
 import 'terminal/_key_toolbar.dart';
+import 'terminal/web_preview.dart';
 
 class TerminalDetailScreen extends StatefulWidget {
   final AppState? appState;
@@ -127,6 +128,22 @@ class _TerminalDetailScreenState extends State<TerminalDetailScreen> {
                     ),
                     titleSpacing: 0,
                     actions: [
+                      if (terminal != null)
+                        IconButton(
+                          tooltip: 'Preview web server',
+                          icon: const Icon(Icons.language_outlined),
+                          onPressed: !connected
+                              ? null
+                              : () => showWebPreview(
+                                  context,
+                                  terminal.buffer.getText(),
+                                  () => hub == null
+                                      ? appState!.terminals.createWebPanel(
+                                          sessionId,
+                                        )
+                                      : hub.createWebPanel(bid!, sessionId),
+                                ),
+                        ),
                       if (terminal != null)
                         IconButton(
                           icon: const Icon(Icons.fullscreen),

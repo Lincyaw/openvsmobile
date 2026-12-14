@@ -12,6 +12,7 @@
 //   5. Method table + handlers.
 //   6. dispatch() + runAuthHandshake() entry points.
 
+import { TerminalWebPreview } from "./terminalWebPreview.js";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import type { WebSocket } from "ws";
@@ -683,6 +684,40 @@ methods.set("terminal.adoptExternalSession", (ctx, params) => {
     ...snap,
   };
 });
+
+methods.set("terminal.web.open", (ctx, params) => {
+  const p = asBag(params);
+  const sessionId = requireString(p, "sessionId");
+  findTerminal(ctx, sessionId);
+  const sub = requireSubscriber(ctx);
+  const preview = new TerminalWebPreview(
+    sessionId,
+    optionalPositiveInt(p, "port") ?? 0,
+    optionalBool(p, "https") ?? false,
+  );
+  sub.webPreview?.close();
+  sub.webPreview = preview;
+  return { instance: preview.instance };
+});
+
+for (const action of ["connect", "write", "close", "dispose"]) {
+  methods.set(`terminal.web.${action}`, async (ctx, params) => {
+    const p = asBag(params);
+    const sub = requireSubscriber(ctx);
+    const web = sub.webPreview;
+    if (!web || web.instance !== requireString(p, "instance")) {
+      throw new RpcError(RPC_ERR.notReady, "Web preview unavailable");
+    }
+    if (action === "dispose") {
+      web.close();
+      sub.webPreview = undefined;
+    } else {
+      if (action === "connect") findTerminal(ctx, web.sessionId);
+      await web.channel(ctx.ws, action, requireString(p, "stream"), p.data);
+    }
+    return {};
+  });
+}
 
 const gzipAsync = promisify(gzip);
 methods.set("terminal.history", async (ctx, params) => {
