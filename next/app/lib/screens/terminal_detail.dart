@@ -16,10 +16,12 @@ import 'package:xterm/xterm.dart';
 import '../app_state.dart';
 import '../backend_client.dart';
 import '../services/terminal_gesture_host.dart';
+import '../services/terminal_links.dart';
 import '../settings_store.dart';
 import '../state/terminal_hub.dart';
 import '../ui/app_tokens.dart';
 import 'terminal/_key_toolbar.dart';
+import 'terminal/copy_output.dart';
 import 'terminal/web_preview.dart';
 
 class TerminalDetailScreen extends StatefulWidget {
@@ -130,13 +132,22 @@ class _TerminalDetailScreenState extends State<TerminalDetailScreen> {
                     actions: [
                       if (terminal != null)
                         IconButton(
+                          tooltip: 'Select and copy output',
+                          icon: const Icon(Icons.copy_outlined),
+                          onPressed: () => showCopyOutput(
+                            context,
+                            terminal.buffer.getText(),
+                          ),
+                        ),
+                      if (terminal != null)
+                        IconButton(
                           tooltip: 'Preview web server',
                           icon: const Icon(Icons.language_outlined),
                           onPressed: !connected
                               ? null
                               : () => showWebPreview(
                                   context,
-                                  terminal.buffer.getText(),
+                                  terminal.webLinks,
                                   () => hub == null
                                       ? appState!.terminals.createWebPanel(
                                           sessionId,

@@ -445,7 +445,13 @@ class TerminalGestureHostState extends State<TerminalGestureHost>
     _stopFling();
     // Keyboard visibility is deliberately left alone: toggling it here
     // resizes the PTY mid-gesture and the word under the finger moves.
-    state.renderTerminal.selectWord(localPos);
+    final render = state.renderTerminal;
+    final cell = render.getCellOffset(localPos);
+    if (widget.terminal.buffer.getWordBoundary(cell) == null) {
+      render.selectCharacters(localPos, localPos);
+    } else {
+      render.selectWord(localPos);
+    }
     _selectAnchor = localPos;
     setState(() => _mode = _Mode.select);
   }
@@ -489,30 +495,30 @@ class TerminalGestureHostState extends State<TerminalGestureHost>
     );
   }
 
-  CellOffset? _cellOffsetAtGlobal(
-    Offset globalPosition, {
-    required bool endExclusive,
-  }) {
-    final renderObject = context.findRenderObject();
-    final state = widget.terminalViewKey.currentState;
-    if (renderObject is! RenderBox || state == null) return null;
-    final local = renderObject.globalToLocal(globalPosition);
-    final cell = state.renderTerminal.getCellOffset(local);
-    if (!endExclusive) return cell;
-    final endX = cell.x + 1 > widget.terminal.viewWidth
-        ? widget.terminal.viewWidth
-        : cell.x + 1;
-    return CellOffset(endX, cell.y);
-  }
+  Offset? _dragOrigin;
+  CellOffset? _dragCell;
 
   void _dragSelectionHandle(_SelectionHandle handle, Offset globalPosition) {
     final current = widget.terminalController.selection?.normalized;
-    if (current == null) return;
-    final moved = _cellOffsetAtGlobal(
-      globalPosition,
-      endExclusive: handle == _SelectionHandle.end,
+    final size = widget.terminalViewKey.currentState?.renderTerminal.cellSize;
+    final cell = _dragCell;
+    final origin = _dragOrigin;
+    if (current == null || cell == null || origin == null || size == null) {
+      return;
+    }
+    // The knob sits below the line and is clamped at screen edges. Move
+    // relative to the original cell, never to the finger's absolute row.
+    final delta = globalPosition - origin;
+    final moved = CellOffset(
+      (cell.x + (delta.dx / size.width).round()).clamp(
+        0,
+        widget.terminal.viewWidth,
+      ),
+      (cell.y + (delta.dy / size.height).round()).clamp(
+        0,
+        widget.terminal.buffer.lines.length - 1,
+      ),
     );
-    if (moved == null) return;
     final begin = handle == _SelectionHandle.start ? moved : current.begin;
     final end = handle == _SelectionHandle.end ? moved : current.end;
     widget.terminalController.setSelection(
@@ -527,7 +533,13 @@ class TerminalGestureHostState extends State<TerminalGestureHost>
     Offset globalPosition,
   ) {
     HapticFeedback.selectionClick();
-    _dragSelectionHandle(handle, globalPosition);
+    final range = widget.terminalController.selection?.normalized;
+    _dragOrigin = globalPosition;
+    _dragCell = range == null
+        ? null
+        : handle == _SelectionHandle.start
+        ? range.begin
+        : _visualSelectionEnd(range);
   }
 
   Offset? _selectionHandleOffset(CellOffset cell) {
@@ -544,6 +556,14 @@ class TerminalGestureHostState extends State<TerminalGestureHost>
       return CellOffset(widget.terminal.viewWidth, end.y - 1);
     }
     return end;
+  }
+
+  bool get _toolbarAtTop {
+    final selection = widget.terminalController.selection?.normalized;
+    if (selection == null) return false;
+    final end = _selectionHandleOffset(_visualSelectionEnd(selection));
+    final render = widget.terminalViewKey.currentState?.renderTerminal;
+    return end != null && render != null && end.dy > render.size.height / 2;
   }
 
   Widget _buildSelectionHandles() {
@@ -895,7 +915,8 @@ class TerminalGestureHostState extends State<TerminalGestureHost>
           Positioned(
             left: 0,
             right: 0,
-            bottom: 0,
+            top: _toolbarAtTop ? 0 : null,
+            bottom: _toolbarAtTop ? null : 0,
             child: Focus(
               canRequestFocus: false,
               descendantsAreFocusable: false,
@@ -951,6 +972,7 @@ class _SelectionHandleControl extends StatelessWidget {
         label: 'Selection handle',
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
+          dragStartBehavior: DragStartBehavior.down,
           onPanStart: (details) => onDragStart(details.globalPosition),
           onPanUpdate: (details) => onDragUpdate(details.globalPosition),
           child: Align(

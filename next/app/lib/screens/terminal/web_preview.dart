@@ -6,7 +6,7 @@ import '../../services/web_panel.dart';
 
 Future<void> showWebPreview(
   BuildContext context,
-  String text,
+  List<Uri> links,
   WebPanel? Function() create,
 ) async {
   final nav = Navigator.of(context);
@@ -15,7 +15,7 @@ Future<void> showWebPreview(
     useSafeArea: true,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (_) => _PortPicker(links: terminalWebLinks(text)),
+    builder: (_) => _PortPicker(links: links),
   );
   if (!context.mounted || target == null) return;
   await nav.push(
@@ -57,7 +57,28 @@ class _PortPickerState extends State<_PortPicker> {
             const Text(
               'Open a web service running on this terminal’s backend.',
             ),
+            if (widget.links.isNotEmpty) ...[
+              const SizedBox(height: 20),
+              Text(
+                'Links from this terminal',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              for (final link in widget.links)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('${link.scheme}://localhost:${link.port}'),
+                  subtitle:
+                      link.hasQuery || link.hasFragment || link.path.length > 1
+                      ? const Text('Open full link with launch parameters')
+                      : null,
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.pop(context, link),
+                ),
+            ],
             const SizedBox(height: 16),
+            if (widget.links.isNotEmpty)
+              const Text('Or open a port without launch parameters'),
+            const SizedBox(height: 8),
             Form(
               child: Builder(
                 builder: (context) {
@@ -117,20 +138,6 @@ class _PortPickerState extends State<_PortPicker> {
               value: _https,
               onChanged: (v) => setState(() => _https = v),
             ),
-            if (widget.links.isNotEmpty) ...[
-              const SizedBox(height: 20),
-              Text(
-                'From terminal output',
-                style: Theme.of(context).textTheme.titleSmall,
-              ),
-              for (final link in widget.links)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text('${link.scheme}://localhost:${link.port}'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.pop(context, link),
-                ),
-            ],
           ],
         ),
       ),

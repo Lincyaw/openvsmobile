@@ -12,6 +12,7 @@
 // RenderTerminal selection state.
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xterm/xterm.dart';
 
@@ -289,7 +290,23 @@ void main() {
     );
     await tester.pump();
 
-    expect(terminal.buffer.getText(ctrl.selection!), contains('alpha beta'));
+    expect(ctrl.selection!.end.y, 0);
+    expect(terminal.buffer.getText(ctrl.selection!), 'alpha beta ');
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = call.arguments['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.tap(find.text('Copy'));
+    await tester.pump();
+    expect(copied, 'alpha beta ');
+    expect(ctrl.selection, isNull);
   });
 
   testWidgets('fast drag does not trigger long-press selection', (

@@ -39,6 +39,32 @@ Widget _wrap(AppState appState, String sessionId) {
 }
 
 void main() {
+  testWidgets('copy output stays selectable while the PTY keeps writing', (
+    tester,
+  ) async {
+    final appState = AppState(client: BackendClient());
+    addTearDown(appState.dispose);
+    appState.debugSetActiveWorkspace(_workspace);
+    appState.debugSeedTerminals(_workspace.id, const [_session]);
+    await tester.pumpWidget(_wrap(appState, _session.id));
+    final terminal = appState.terminalFor(_session.id);
+    terminal.write('alpha');
+    await tester.pump();
+    await tester.tap(find.byTooltip('Select and copy output'));
+    await tester.pumpAndSettle();
+    terminal.write(' beta');
+    await tester.pump();
+    expect(find.text('alpha'), findsOneWidget);
+    await tester.longPress(find.text('alpha'));
+    await tester.pumpAndSettle();
+    expect(find.text('Copy'), findsOneWidget);
+    await tester.tap(find.text('Copy'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(terminal.buffer.getText(), contains('alpha beta'));
+  });
+
   testWidgets(
     'phone keyboard frees one row and keeps scrollable shortcuts usable',
     (tester) async {

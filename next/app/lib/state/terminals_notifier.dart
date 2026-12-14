@@ -28,6 +28,7 @@ import 'package:xterm/xterm.dart';
 import '../backend_client.dart';
 import '../models.dart';
 import '../services/diag_log.dart';
+import '../services/terminal_links.dart';
 import '../services/web_panel.dart';
 import '../services/terminal_diag.dart';
 
@@ -880,7 +881,7 @@ class TerminalsNotifier extends ChangeNotifier {
   // ---- Internals ----
 
   Terminal _buildTerminal(String sessionId) {
-    final t = Terminal(maxLines: 5000);
+    final t = Terminal(maxLines: 5000)..trackWebLinks();
     bool lastAlt = false;
     t.addListener(() {
       final nowAlt = t.isUsingAltBuffer;
