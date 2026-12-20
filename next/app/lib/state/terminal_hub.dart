@@ -1,6 +1,6 @@
 // Multi-backend terminal aggregation.
 //
-// Files / Plugins / Notifications remain scoped to the active backend via
+// Files / Ports / Notifications remain scoped to the active backend via
 // AppState. Terminals are different: they are lightweight, long-lived PTYs
 // that users expect to scan across all saved backend hosts. The active backend shares AppState’s connection and terminal
 // model. The hub owns clients only for other saved backends.

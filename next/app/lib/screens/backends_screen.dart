@@ -1,5 +1,5 @@
 // Backends management screen: list of saved backends, add / rename / delete,
-// and choose which backend powers Files / Plugins / workspace state. Terminal
+// and choose which backend powers Files / Ports / workspace state. Terminal
 // sessions are aggregated separately by TerminalHub, which auto-connects every
 // complete saved backend.
 //
@@ -36,7 +36,7 @@ class BackendsScreen extends StatelessWidget {
   /// (first remaining backend) or land on the empty state.
   final Future<void> Function(String id) onDelete;
 
-  /// Make [id] the Files / Plugins / workspace backend.
+  /// Make [id] the Files / Ports / workspace backend.
   final Future<void> Function(String id) onSwitch;
 
   /// Save the current backend list to a user-chosen document.
@@ -134,9 +134,7 @@ class BackendsScreen extends StatelessWidget {
     if (target == null) return;
     await onAdd(target, makeActive: true);
     if (!context.mounted) return;
-    final name = target.name.isEmpty
-        ? _backendEndpointLabel(target)
-        : target.name;
+    final name = target.name.isEmpty ? target.endpointLabel : target.name;
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text('Added $name')));
@@ -265,7 +263,7 @@ class BackendsScreen extends StatelessWidget {
       builder: (ctx) => AlertDialog(
         title: Text('Remove ${t.name}?'),
         content: Text(
-          'This forgets ${_backendEndpointLabel(t)} on this device. The '
+          'This forgets ${t.endpointLabel} on this device. The '
           'backend itself keeps running.',
         ),
         actions: [
@@ -433,18 +431,6 @@ class BackendsScreen extends StatelessWidget {
 
 enum _BackendsAction { export, import }
 
-String _backendEndpointLabel(BackendTarget target) =>
-    switch (target.transport) {
-      BackendTransport.websocket => '${target.host}:${target.port}',
-      BackendTransport.iroh => 'iroh:${_shortIrohLabel(target)}',
-    };
-
-String _shortIrohLabel(BackendTarget target) {
-  final raw = (target.irohEndpointId ?? target.irohTicket ?? '').trim();
-  if (raw.isEmpty) return 'ticket';
-  return raw.substring(0, raw.length < 12 ? raw.length : 12);
-}
-
 class _EmptyState extends StatelessWidget {
   final VoidCallback onAdd;
   const _EmptyState({required this.onAdd});
@@ -510,7 +496,7 @@ class _BackendTile extends StatelessWidget {
   };
 
   String _statusLabel() {
-    if (isActive) return 'Files/Plugins target · Terminal auto-connects';
+    if (isActive) return 'Files/Ports target · Terminal auto-connects';
     return 'Terminal auto-connects';
   }
 
@@ -519,7 +505,7 @@ class _BackendTile extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final subtitle =
-        '${_backendEndpointLabel(target)} · ${_originLabel()}\n'
+        '${target.endpointLabel} · ${_originLabel()}\n'
         '${_statusLabel()}';
     return ListTile(
       leading: Icon(switch (target.transport) {
@@ -560,7 +546,7 @@ class _BackendTile extends StatelessWidget {
           if (onUseForWorkspace != null)
             const PopupMenuItem(
               value: 'use',
-              child: Text('Use for Files/Plugins'),
+              child: Text('Use for Files/Ports'),
             ),
           const PopupMenuItem(value: 'rename', child: Text('Rename')),
           const PopupMenuItem(value: 'edit', child: Text('Edit details')),

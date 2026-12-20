@@ -1,16 +1,4 @@
-// iOS-style inset-grouped section (Batch 2 — §4.3).
-//
-// Carries the "Settings-app / mini-program" visual identity: an optional
-// caption-style title rendered above a single rounded surface, with
-// 1px hairline dividers between rows. The renderer uses this when a
-// plugin author emits `UiSection { variant: 'inset' }`; the host's
-// SettingsTab uses the same widget directly (without going through the
-// JSON wire format) so the visual primitive stays one source of truth.
-//
-// Why a separate file: ui_renderer.dart is the wire→Material adapter
-// layer. Lifting the inset visual into its own widget lets non-plugin
-// surfaces (the host's Settings tab) consume it without round-tripping
-// through UiNode.
+// Settings groups related rows in a rounded surface with an optional title.
 
 import 'package:flutter/material.dart';
 

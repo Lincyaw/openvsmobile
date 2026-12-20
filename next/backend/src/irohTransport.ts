@@ -1,6 +1,6 @@
 // Default-on Iroh transport for the same frontend JSON-RPC protocol that
 // also rides over /rpc WebSocket. Iroh handles peer reachability; the auth
-// token and all workspace/terminal/plugin semantics stay unchanged.
+// token and all workspace/terminal semantics stay unchanged.
 //
 // Disable with:
 //   OPENVSMOBILE_IROH=0

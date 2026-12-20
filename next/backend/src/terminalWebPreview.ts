@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createConnection, type Socket } from "node:net";
+import { createConnection, type Socket, type TcpNetConnectOpts } from "node:net";
 import { connect as connectTls } from "node:tls";
 import type { WebSocket } from "ws";
 import { RPC_ERR, RpcError, sendNotification } from "./rpc.js";
@@ -15,7 +15,7 @@ export class TerminalWebPreview {
   private readonly streams = new Map<string, Stream>();
 
   constructor(
-    readonly sessionId: string,
+    readonly sessionId: string | undefined,
     private readonly port: number,
     private readonly https: boolean,
   ) {
@@ -73,7 +73,7 @@ export class TerminalWebPreview {
     }
     // Some dev servers bind localhost only on IPv6. Keep both candidates
     // local and avoid a dependency on the machine's DNS configuration.
-    const loopback = createConnection({
+    const loopback: TcpNetConnectOpts = {
       host: "localhost",
       port: this.port,
       autoSelectFamily: true,
@@ -81,17 +81,18 @@ export class TerminalWebPreview {
         { address: "127.0.0.1", family: 4 },
         { address: "::1", family: 6 },
       ]),
-    });
-    // Only the backend-local development server may use an untrusted
-    // certificate. The workbench transport retains its own trust policy.
+    };
+    // TLS must own the dial. Wrapping a pending TCP socket can leave TLS
+    // attached to a discarded handle when Node retries on IPv6.
     const socket = this.https
       ? connectTls({
-          socket: loopback,
+          ...loopback,
           servername: "localhost",
           ALPNProtocols: ["http/1.1"],
+          // Accept development certificates only on the loopback hop.
           rejectUnauthorized: false,
         })
-      : loopback;
+      : createConnection(loopback);
     const stream = { socket, version: 0 };
     streams.set(id, stream);
     const params = () => ({

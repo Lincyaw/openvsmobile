@@ -61,32 +61,6 @@ dependencies:
   # main.dart can route to the notification center.
   app_links: ^6.3.2
   flutter_highlight: ^0.7.0
-  # Batch 4 widget vocabulary (§4.3): `UiListTile.swipeActions` renders
-  # an iOS Mail / Things 3-style swipe-from-right action strip. Built-in
-  # `Dismissible` handles one-action swipe-to-commit, but peek-and-pick
-  # with multiple distinct actions (Archive + Delete on a notes row, …)
-  # needs a maintained slidable widget — `flutter_slidable` is the
-  # established package and keeps the gesture geometry consistent with
-  # the platform conventions plugin authors already expect.
-  flutter_slidable: ^4.0.0
-  # Batch 3 widget vocabulary (§4.3): `UiMarkdown` strict-subset
-  # rendering. Configured with `extensionSet: md.ExtensionSet.none` so
-  # tables / footnotes / autolinks stay off; the empty inline-syntax
-  # list disables raw HTML; images route through `imageBuilder` to a
-  # plain-text stub so the spec's "no images" rule holds. The widget
-  # inherits the same `Theme.of` text scale as the rest of the
-  # renderer so plugin markdown stays visually consistent with the
-  # surrounding `UiText`.
-  #
-  # `flutter_markdown_plus` is the maintained fork of the now-
-  # discontinued `flutter_markdown`; same API surface (extensionSet,
-  # imageBuilder, onTapLink) with active upstream.
-  flutter_markdown_plus: ^1.0.7
-  # `markdown` underpins `flutter_markdown_plus` and we import it
-  # directly to pin `md.ExtensionSet.none` on the strict-subset
-  # UiMarkdown renderer (Batch 3 — §4.3). Listing it explicitly keeps
-  # the `depend_on_referenced_packages` lint quiet.
-  markdown: ^7.3.0
   # UI + monospace fonts. Runtime-fetched and cached by `google_fonts` so we
   # do not bundle font binaries into the APK. When the device is offline and
   # the font has not been cached yet, the package silently falls back to the
@@ -96,6 +70,8 @@ dependencies:
   # BackendTarget; no network call happens during scanning.
   mobile_scanner: ^7.2.0
   webview_flutter: ^4.14.1
+  # Identify the preview WebView when its Android renderer exits.
+  webview_flutter_android: ^4.14.1
 
 dev_dependencies:
   flutter_test:
@@ -134,9 +110,6 @@ flutter:
   # Regular is bundled to keep APK size sane; bold cells use Skia
   # synthetic bold, which is acceptable in a terminal context.
   fonts:
-    - family: FeatherIcons
-      fonts:
-        - asset: assets/fonts/feather.ttf
     - family: JetBrainsMonoNF
       fonts:
         - asset: assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf

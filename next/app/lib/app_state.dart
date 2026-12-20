@@ -19,15 +19,13 @@ import 'package:xterm/xterm.dart';
 import 'backend_client.dart';
 import 'models.dart';
 import 'notification.dart';
-import 'selection_context.dart';
 import 'services/ssh_bootstrap.dart';
 import 'state/notifications_model.dart';
 import 'state/agent_hooks_model.dart';
-import 'state/plugins_model.dart';
+import 'state/ports_model.dart';
 import 'state/publish_tokens_model.dart';
 import 'state/terminals_notifier.dart';
 import 'state/workspace_model.dart';
-import 'ui/ui_panels_model.dart';
 
 /// Diff-cache key. Either `workspaceHead` is set (probe key — looked up when
 /// HEAD has not moved) OR `baseSha`+`headSha` are set (content-addressed key
@@ -52,9 +50,8 @@ class AppState extends ChangeNotifier {
   late final WorkspacesModel _workspacesModel;
   late final NotificationsModel _notifications;
   late final AgentHooksModel _agentHooks;
-  late final PluginsModel _plugins;
+  late final PortsModel ports;
   late final PublishTokensModel _publishTokens;
-  late final UiPanelsModel _uiPanels;
   StreamSubscription<BackendNotification>? _notifSub;
   int _backendSessionEpoch = 0;
 
@@ -114,9 +111,6 @@ class AppState extends ChangeNotifier {
   // ---- Last operation error (surfaced via SnackBar by the calling screen) ----
   String? _lastOperationError;
 
-  // ---- Current code/diff selection context (plugin command input) ----
-  SelectionContext? _selectionContext;
-
   AppState({required this.client, this.deviceId = ''}) {
     _connectionState = client.state.value;
     _lastConnectionError = client.lastError.value;
@@ -138,15 +132,12 @@ class AppState extends ChangeNotifier {
       reportError: _reportOperationError,
     );
     _agentHooks.addListener(notifyListeners);
-    _plugins = PluginsModel(client: client, reportError: _reportOperationError);
-    _plugins.addListener(notifyListeners);
+    ports = PortsModel(client);
     _publishTokens = PublishTokensModel(
       client: client,
       reportError: _reportOperationError,
     );
     _publishTokens.addListener(notifyListeners);
-    _uiPanels = UiPanelsModel(client: client);
-    _uiPanels.addListener(notifyListeners);
     client.state.addListener(_onConnState);
     client.lastError.addListener(_onConnError);
     _notifSub = client.notifications.listen(_onNotification);
@@ -244,19 +235,10 @@ class AppState extends ChangeNotifier {
   /// notifications when they finish.
   AgentHooksModel get agentHooks => _agentHooks;
 
-  /// Plugin registry (design §3 / issue C4). Backs the Plugins tab —
-  /// AppState forwards notifyListeners so widgets only listen here.
-  PluginsModel get plugins => _plugins;
-
   /// Publish-token admin surface (design section 4.5). Used by Settings ->
   /// Webhook tokens so agent/CI notification credentials stay in AppState
   /// instead of a screen-local backend cache.
   PublishTokensModel get publishTokens => _publishTokens;
-
-  /// Plugin-owned UI panels (design §4.3 / issue C3). The Plugins-tab
-  /// detail view subscribes via `subscribe()` once on connect and
-  /// renders snapshots through `UiRenderer`.
-  UiPanelsModel get uiPanels => _uiPanels;
 
   /// Per-workspace state lookup. Returns null if the workspace hasn't been
   /// subscribed yet (e.g. between activate and the first event).
@@ -285,43 +267,10 @@ class AppState extends ChangeNotifier {
   /// has displayed it.
   String? get lastOperationError => _lastOperationError;
 
-  /// Last structured selection made in a code surface. File and diff viewers
-  /// update this as the user drags handles; plugin commands receive it as
-  /// `{ selection: ... }` when invoked from a selection-aware surface.
-  SelectionContext? get selectionContext => _selectionContext;
-
   void clearLastOperationError() {
     if (_lastOperationError == null) return;
     _lastOperationError = null;
     notifyListeners();
-  }
-
-  void setSelectionContext(SelectionContext? selection) {
-    if (_selectionContext == selection) return;
-    _selectionContext = selection;
-    notifyListeners();
-  }
-
-  void clearSelectionContext({String? sourceId}) {
-    final current = _selectionContext;
-    if (current == null) return;
-    if (sourceId != null && current.sourceId != sourceId) return;
-    _selectionContext = null;
-    notifyListeners();
-  }
-
-  Future<dynamic> invokePluginCommandWithSelection({
-    required String pluginId,
-    required String commandId,
-  }) {
-    final selection = _selectionContext;
-    return _plugins.invokeCommand(
-      pluginId,
-      commandId,
-      args: selection == null
-          ? null
-          : <String, dynamic>{'selection': selection.toJson()},
-    );
   }
 
   void _reportOperationError(String message) {
@@ -344,14 +293,12 @@ class AppState extends ChangeNotifier {
     _lastBootstrapSuccess = null;
     _lastBootstrapFailure = null;
     _lastOperationError = null;
-    _selectionContext = null;
     _terminals.clearAll();
     _workspacesModel.clearAll();
     _notifications.resetLocal();
     _agentHooks.resetLocal();
-    _plugins.resetLocal();
+    ports.resetLocal();
     _publishTokens.resetLocal();
-    _uiPanels.resetLocal();
     notifyListeners();
   }
 
@@ -375,17 +322,6 @@ class AppState extends ChangeNotifier {
       // wiping the last-known feed (first principle #4), while avoiding the
       // "empty until manual Refresh" state after app restart.
       unawaited(_notifications.subscribeAndBackfillIfEmpty());
-      // Plugin surface + UI-descriptor fan-out follow the same shape —
-      // subscribe on every successful connect; failures self-log. On a
-      // cold start there is no cached plugin list yet, so pull exactly one
-      // initial snapshot; reconnects keep the last-known list visible and
-      // only resubscribe to pushes.
-      if (!_plugins.isLoaded && _plugins.plugins.isEmpty) {
-        unawaited(_plugins.subscribeAndRefresh());
-      } else {
-        unawaited(_plugins.subscribe());
-      }
-      unawaited(_uiPanels.subscribe());
       notifyListeners();
       return;
     }
@@ -485,15 +421,6 @@ class AppState extends ChangeNotifier {
         if (oldId is String && newId is String) {
           _notifications.onSuperseded(oldId, newId);
         }
-        break;
-      case BackendNotifications.pluginStateChanged:
-        _plugins.onStateChanged(params);
-        break;
-      case 'ui.tree':
-        _uiPanels.onUiTree(params);
-        break;
-      case 'ui.modal':
-        _uiPanels.onUiModal(params);
         break;
       default:
         // Ignore unknown notifications (forward-compat).
@@ -1142,12 +1069,9 @@ class AppState extends ChangeNotifier {
     _notifications.dispose();
     _agentHooks.removeListener(notifyListeners);
     _agentHooks.dispose();
-    _plugins.removeListener(notifyListeners);
-    _plugins.dispose();
+    ports.dispose();
     _publishTokens.removeListener(notifyListeners);
     _publishTokens.dispose();
-    _uiPanels.removeListener(notifyListeners);
-    _uiPanels.dispose();
     _notifSub?.cancel();
     super.dispose();
   }

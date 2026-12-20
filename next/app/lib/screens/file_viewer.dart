@@ -7,12 +7,9 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_highlight/flutter_highlight.dart';
 
-import '../app_state.dart';
 import '../models.dart';
-import '../selection_context.dart';
 import '../ui/app_tokens.dart';
 import '../ui/highlight_theme.dart';
-import 'selection_plugin_action_button.dart';
 
 /// Files larger than this render as plain monospace text. Highlighting is
 /// synchronous and would block the UI thread for big files; pure
@@ -117,12 +114,10 @@ String? _languageForPath(String path) {
 class FileViewerScreen extends StatefulWidget {
   final String path;
   final FileContent content;
-  final AppState? appState;
   const FileViewerScreen({
     super.key,
     required this.path,
     required this.content,
-    this.appState,
   });
 
   @override
@@ -138,57 +133,12 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
   List<int> _matchLines = const [];
   int _matchIndex = 0;
 
-  String get _selectionSourceId => SelectionContext.fileSourceId(widget.path);
-
-  String? get _workspaceId => widget.appState?.currentWorkspace?.id;
-
-  String? get _workspaceRoot => widget.appState?.currentWorkspace?.root;
-
-  String? get _relativePath {
-    final root = _workspaceRoot;
-    if (root == null || root.isEmpty) return null;
-    if (widget.path == root) return '';
-    if (widget.path.startsWith('$root/')) {
-      return widget.path.substring(root.length + 1);
-    }
-    return null;
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    widget.appState?.clearSelectionContext();
-  }
-
-  @override
-  void didUpdateWidget(covariant FileViewerScreen oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.path != widget.path ||
-        oldWidget.appState != widget.appState) {
-      oldWidget.appState?.clearSelectionContext(
-        sourceId: SelectionContext.fileSourceId(oldWidget.path),
-      );
-      widget.appState?.clearSelectionContext();
-    }
-  }
-
   @override
   void dispose() {
-    widget.appState?.clearSelectionContext(sourceId: _selectionSourceId);
     _searchController.dispose();
     _searchFocus.dispose();
     _codeScroll.dispose();
     super.dispose();
-  }
-
-  void _onSelectionContextChanged(SelectionContext? selection) {
-    final appState = widget.appState;
-    if (appState == null) return;
-    if (selection == null) {
-      appState.clearSelectionContext(sourceId: _selectionSourceId);
-    } else {
-      appState.setSelectionContext(selection);
-    }
   }
 
   void _toggleSearch(String text) {
@@ -293,8 +243,6 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
               )
             : Text(fileName),
         actions: [
-          if (widget.appState != null)
-            SelectionPluginActionButton(appState: widget.appState!),
           if (isText)
             IconButton(
               key: const ValueKey<String>('file-search-toggle'),
@@ -346,10 +294,6 @@ class _FileViewerScreenState extends State<FileViewerScreen> {
                     currentMatchLine: _matchLines.isEmpty
                         ? null
                         : _matchLines[_matchIndex],
-                    workspaceId: _workspaceId,
-                    workspaceRoot: _workspaceRoot,
-                    relativePath: _relativePath,
-                    onSelectionContextChanged: _onSelectionContextChanged,
                   ),
                 ),
               ],
@@ -363,19 +307,11 @@ class _TextBody extends StatelessWidget {
   final String text;
   final ScrollController scrollController;
   final int? currentMatchLine;
-  final String? workspaceId;
-  final String? workspaceRoot;
-  final String? relativePath;
-  final ValueChanged<SelectionContext?>? onSelectionContextChanged;
   const _TextBody({
     required this.path,
     required this.text,
     required this.scrollController,
     required this.currentMatchLine,
-    required this.workspaceId,
-    required this.workspaceRoot,
-    required this.relativePath,
-    this.onSelectionContextChanged,
   });
 
   @override
@@ -392,24 +328,7 @@ class _TextBody extends StatelessWidget {
         controller: scrollController,
         lineCount: lineCount,
         currentLine: currentMatchLine,
-        child: SelectableText(
-          text,
-          style: codeStyle,
-          onSelectionChanged: (selection, _) {
-            onSelectionContextChanged?.call(
-              SelectionContext.fromFileOffsets(
-                path: path,
-                fullText: text,
-                baseOffset: selection.baseOffset,
-                extentOffset: selection.extentOffset,
-                language: language,
-                workspaceId: workspaceId,
-                workspaceRoot: workspaceRoot,
-                relativePath: relativePath,
-              ),
-            );
-          },
-        ),
+        child: SelectableText(text, style: codeStyle),
       );
     }
 
@@ -420,21 +339,6 @@ class _TextBody extends StatelessWidget {
       lineCount: lineCount,
       currentLine: currentMatchLine,
       child: SelectionArea(
-        onSelectionChanged: (content) {
-          onSelectionContextChanged?.call(
-            content == null
-                ? null
-                : SelectionContext.fromFileSelectedText(
-                    path: path,
-                    fullText: text,
-                    selectedText: content.plainText,
-                    language: language,
-                    workspaceId: workspaceId,
-                    workspaceRoot: workspaceRoot,
-                    relativePath: relativePath,
-                  ),
-          );
-        },
         child: HighlightView(
           text,
           language: language,

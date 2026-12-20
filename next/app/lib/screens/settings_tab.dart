@@ -3,15 +3,6 @@
 // design doc / issue C5 this replaces the transitional More tab. Each tile
 // pushes a dedicated screen — Settings itself is intentionally not a long
 // scroll of controls.
-//
-// Visual rework (Batch 2 — §4.3): the surface now uses the same
-// `InsetSection` primitive the plugin UI renderer uses when a plugin
-// author emits `UiSection { variant: 'inset' }`. Tiles are normal
-// `ListTile`s wrapped in that surface; the picker for Theme stays a
-// dialog (it's a tri-state radio, and turning it into a `UiSelect`
-// would require either a host-side widget shim or driving Settings
-// through `UiRenderer` — that's the heavier Option 2, out of scope for
-// this batch).
 
 import 'dart:async';
 
@@ -359,10 +350,10 @@ class _RemoteControlSummary extends StatelessWidget {
       appState.connectionState,
       scheme,
     );
-    final title = active == null ? 'No backend selected' : _backendName(active);
+    final title = active == null ? 'No backend selected' : active.displayName;
     final endpoint = active == null
         ? 'Add a backend to start'
-        : _backendEndpointLabel(active);
+        : active.endpointLabel;
     final hookChip = _agentHooksPresentation(appState, scheme);
 
     return Padding(
@@ -537,25 +528,6 @@ _ConnectionPresentation _connectionPresentation(
       accent: scheme.onSurfaceVariant,
     ),
   };
-}
-
-String _backendName(BackendTarget target) {
-  final name = target.name.trim();
-  if (name.isNotEmpty) return name;
-  return _backendEndpointLabel(target);
-}
-
-String _backendEndpointLabel(BackendTarget target) =>
-    switch (target.transport) {
-      BackendTransport.websocket =>
-        target.host.isEmpty ? 'websocket' : '${target.host}:${target.port}',
-      BackendTransport.iroh => 'iroh:${_shortIrohLabel(target)}',
-    };
-
-String _shortIrohLabel(BackendTarget target) {
-  final raw = (target.irohEndpointId ?? target.irohTicket ?? '').trim();
-  if (raw.isEmpty) return 'ticket';
-  return raw.substring(0, raw.length < 12 ? raw.length : 12);
 }
 
 String _backendCountLabel(AppPersistedState state) {

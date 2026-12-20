@@ -222,7 +222,7 @@ describe("validateNotificationInput (unit)", () => {
     expect(out.important).toBe(true);
   });
 
-  it("accepts spoken text and plugin reply metadata", () => {
+  it("accepts spoken text and ignores legacy reply metadata", () => {
     const out = validateNotificationInput({
       source: "agent",
       level: "info",
@@ -243,13 +243,7 @@ describe("validateNotificationInput (unit)", () => {
       body: "Agent finished with one warning",
       detail: "Open the notification to review details",
     });
-    expect(out.reply).toEqual({
-      target: { kind: "plugin", pluginId: "agent", panelId: "home" },
-      event: "reply",
-      context: { runId: "r1" },
-      placeholder: "Reply to agent",
-      confirmRequired: true,
-    });
+    expect(out).not.toHaveProperty("reply");
   });
 });
 
@@ -285,7 +279,7 @@ describe("NotificationStore (unit, no transport)", () => {
     }
   });
 
-  it("round-trips spoken and reply metadata through the payload blob", () => {
+  it("round-trips spoken text and terminal actions through the payload blob", () => {
     const dir = mkdtempSync(join(tmpdir(), "ovsm-store-"));
     const store = new NotificationStore({ dbPath: join(dir, "n.db") });
     try {
@@ -294,17 +288,11 @@ describe("NotificationStore (unit, no transport)", () => {
         level: "info",
         title: "Agent finished",
         spoken: { body: "Agent finished" },
-        reply: {
-          target: { kind: "plugin", pluginId: "agent" },
-          event: "reply",
-        },
+        action: { kind: "open-terminal", sessionId: "s1" },
       });
       const reread = store.get(inserted.notification.id);
       expect(reread?.spoken).toEqual({ body: "Agent finished" });
-      expect(reread?.reply).toEqual({
-        target: { kind: "plugin", pluginId: "agent" },
-        event: "reply",
-      });
+      expect(reread?.action).toEqual({ kind: "open-terminal", sessionId: "s1" });
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });

@@ -152,74 +152,9 @@ class NotificationSpoken {
   }
 }
 
-sealed class NotificationReplyTarget {
-  const NotificationReplyTarget();
-
-  static NotificationReplyTarget? fromJson(Map<String, dynamic>? json) {
-    if (json == null) return null;
-    switch (json['kind']) {
-      case 'plugin':
-        final pluginId = json['pluginId'];
-        if (pluginId is! String || pluginId.isEmpty) return null;
-        final panelId = json['panelId'];
-        return PluginNotificationReplyTarget(
-          pluginId: pluginId,
-          panelId: panelId is String && panelId.isNotEmpty ? panelId : null,
-        );
-      default:
-        return null;
-    }
-  }
-}
-
-class PluginNotificationReplyTarget extends NotificationReplyTarget {
-  final String pluginId;
-  final String? panelId;
-
-  const PluginNotificationReplyTarget({required this.pluginId, this.panelId});
-}
-
-class NotificationReply {
-  final NotificationReplyTarget target;
-  final String? event;
-  final Object? context;
-  final String? placeholder;
-  final bool confirmRequired;
-
-  const NotificationReply({
-    required this.target,
-    this.event,
-    this.context,
-    this.placeholder,
-    this.confirmRequired = false,
-  });
-
-  static NotificationReply? fromJson(Map<String, dynamic>? json) {
-    if (json == null) return null;
-    final target = NotificationReplyTarget.fromJson(
-      json['target'] is Map<String, dynamic>
-          ? json['target'] as Map<String, dynamic>
-          : null,
-    );
-    if (target == null) return null;
-    final event = json['event'];
-    final placeholder = json['placeholder'];
-    return NotificationReply(
-      target: target,
-      event: event is String && event.isNotEmpty ? event : null,
-      context: json['context'],
-      placeholder: placeholder is String ? placeholder : null,
-      confirmRequired: json['confirmRequired'] == true,
-    );
-  }
-}
-
 /// One persisted notification entry. Server-assigned fields (`id`,
 /// `timestamp`, `supersededBy`, `readBy`, `ttlUntil`) are always present
 /// when the backend pushes/returns; sender-only fields are nullable.
-///
-/// Note: `widget` is held as raw JSON. The §4.3 renderer is not wired in v0
-/// — see task brief §"Out of scope".
 class AppNotification {
   final String id;
   final String source;
@@ -230,7 +165,6 @@ class AppNotification {
   final List<NotificationLink> links;
   final NotificationAction? action;
   final NotificationSpoken? spoken;
-  final NotificationReply? reply;
   final String? groupKey;
   final String? supersedes;
   final String? supersededBy;
@@ -238,7 +172,6 @@ class AppNotification {
   final int? ttl;
   final int? ttlUntil;
   final int timestamp;
-  final Object? widget;
   final List<String> readBy;
 
   const AppNotification({
@@ -252,14 +185,12 @@ class AppNotification {
     this.links = const [],
     this.action,
     this.spoken,
-    this.reply,
     this.groupKey,
     this.supersedes,
     this.supersededBy,
     this.important = false,
     this.ttl,
     this.ttlUntil,
-    this.widget,
     this.readBy = const [],
   });
 
@@ -275,7 +206,6 @@ class AppNotification {
     links: links,
     action: action,
     spoken: spoken,
-    reply: reply,
     groupKey: groupKey,
     supersedes: supersedes,
     supersededBy: supersededBy,
@@ -283,7 +213,6 @@ class AppNotification {
     ttl: ttl,
     ttlUntil: ttlUntil,
     timestamp: timestamp,
-    widget: widget,
     readBy: next,
   );
 
@@ -297,7 +226,6 @@ class AppNotification {
     links: links,
     action: action,
     spoken: spoken,
-    reply: reply,
     groupKey: groupKey,
     supersedes: supersedes,
     supersededBy: supersededBy,
@@ -305,7 +233,6 @@ class AppNotification {
     ttl: ttl,
     ttlUntil: ttlUntil,
     timestamp: timestamp,
-    widget: widget,
     readBy: readBy,
   );
 
@@ -341,11 +268,6 @@ class AppNotification {
             ? json['spoken'] as Map<String, dynamic>
             : null,
       ),
-      reply: NotificationReply.fromJson(
-        json['reply'] is Map<String, dynamic>
-            ? json['reply'] as Map<String, dynamic>
-            : null,
-      ),
       groupKey: json['groupKey'] as String?,
       supersedes: json['supersedes'] as String?,
       supersededBy: json['supersededBy'] as String?,
@@ -353,7 +275,6 @@ class AppNotification {
       ttl: (json['ttl'] as num?)?.toInt(),
       ttlUntil: (json['ttlUntil'] as num?)?.toInt(),
       timestamp: (json['timestamp'] as num?)?.toInt() ?? 0,
-      widget: json['widget'],
       readBy: readByRaw is List
           ? readByRaw.whereType<String>().toList(growable: false)
           : const [],

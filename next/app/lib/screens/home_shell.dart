@@ -18,7 +18,7 @@ import '../state/terminal_hub.dart';
 import '../ui/app_tokens.dart';
 import 'files_tab.dart';
 import 'notification_center.dart';
-import 'plugins_tab.dart';
+import 'ports_tab.dart';
 import 'settings_tab.dart';
 import 'terminal_detail.dart';
 import 'terminal_tab.dart';
@@ -75,11 +75,10 @@ class HomeShell extends StatefulWidget {
 /// give the numeric values a meaning so jumps from non-tap code paths
 /// (e.g. the failed-connection banner's Settings button) read as intent
 /// rather than magic numbers. Only the indices we actually reference are
-/// listed; if a future code path needs Files / Terminal / Plugins by
-/// name, extend this block — don't reintroduce raw `0` / `1` / `2`.
+/// listed here.
 const int _kFilesTabIndex = 0;
 const int _kTerminalTabIndex = 1;
-const int _kPluginsTabIndex = 2;
+const int _kPortsTabIndex = 2;
 const int _kSettingsTabIndex = 3;
 
 class _HomeShellState extends State<HomeShell> {
@@ -136,20 +135,28 @@ class _HomeShellState extends State<HomeShell> {
     setState(() {});
   }
 
-  Future<void> _openSwitcher() async {
+  Future<BackendTarget?> _chooseBackend() async {
     final backend = await showModalBottomSheet<BackendTarget>(
       context: context,
       isScrollControlled: true,
-      builder: (ctx) => _WorkspaceBackendSheet(state: widget.state),
+      useSafeArea: true,
+      builder: (ctx) => _BackendSheet(state: widget.state),
     );
-    if (!mounted || backend == null) return;
+    if (!mounted || backend == null) return null;
     if (backend.id != widget.state.activeBackendId) {
       await widget.onSwitchBackend(backend.id);
+    }
+    return backend;
+  }
+
+  Future<void> _openSwitcher() async {
+    final previous = widget.state.activeBackendId;
+    final backend = await _chooseBackend();
+    if (!mounted || backend == null) return;
+    if (previous != backend.id &&
+        widget.appState.connectionState == BackendConnectionState.connected) {
+      await widget.appState.refreshWorkspaces();
       if (!mounted) return;
-      if (widget.appState.connectionState == BackendConnectionState.connected) {
-        await widget.appState.refreshWorkspaces();
-        if (!mounted) return;
-      }
     }
     await showModalBottomSheet<void>(
       context: context,
@@ -273,23 +280,27 @@ class _HomeShellState extends State<HomeShell> {
 
   Widget _buildAppBarTitle(Workspace? currentWorkspace) {
     return switch (_tab) {
-      _kFilesTabIndex => _WorkspaceAppBarTitle(
-        currentWorkspace: currentWorkspace,
+      _kFilesTabIndex => _AppBarTitle(
+        icon: currentWorkspace == null
+            ? Icons.folder_off_outlined
+            : Icons.folder_open,
+        label: currentWorkspace?.label ?? '(choose workspace)',
         onTap: _openSwitcher,
       ),
-      _kTerminalTabIndex => const _StaticAppBarTitle(
+      _kTerminalTabIndex => const _AppBarTitle(
         icon: Icons.terminal_outlined,
         label: 'Terminal',
       ),
-      _kPluginsTabIndex => const _StaticAppBarTitle(
-        icon: Icons.extension_outlined,
-        label: 'Plugins',
+      _kPortsTabIndex => _AppBarTitle(
+        icon: Icons.lan_outlined,
+        label: widget.state.activeBackend?.displayName ?? 'Choose backend',
+        onTap: _chooseBackend,
       ),
-      _kSettingsTabIndex => const _StaticAppBarTitle(
+      _kSettingsTabIndex => const _AppBarTitle(
         icon: Icons.settings_outlined,
         label: 'Settings',
       ),
-      _ => const _StaticAppBarTitle(
+      _ => const _AppBarTitle(
         icon: Icons.folder_outlined,
         label: 'OpenVSMobile',
       ),
@@ -302,7 +313,7 @@ class _HomeShellState extends State<HomeShell> {
     final connState = widget.appState.connectionState;
     final activeBackend = widget.state.activeBackend;
     final showActiveBackendConnectionBanner =
-        _tab == _kFilesTabIndex || _tab == _kPluginsTabIndex;
+        _tab == _kFilesTabIndex || _tab == _kPortsTabIndex;
     final size = MediaQuery.sizeOf(context);
     final wide = size.width >= 840 && size.width > size.height;
     const destinations = [
@@ -317,9 +328,9 @@ class _HomeShellState extends State<HomeShell> {
         label: 'Terminal',
       ),
       NavigationDestination(
-        icon: Icon(Icons.extension_outlined),
-        selectedIcon: Icon(Icons.extension),
-        label: 'Plugins',
+        icon: Icon(Icons.lan_outlined),
+        selectedIcon: Icon(Icons.lan),
+        label: 'Ports',
       ),
       NavigationDestination(
         icon: Icon(Icons.settings_outlined),
@@ -363,9 +374,7 @@ class _HomeShellState extends State<HomeShell> {
                 if (showActiveBackendConnectionBanner)
                   _ConnectionBanner(
                     state: connState,
-                    backendName: activeBackend == null
-                        ? null
-                        : _backendDisplayName(activeBackend),
+                    backendName: activeBackend?.displayName,
                     lastError: widget.appState.lastConnectionError,
                     onOpenSettings: _openSettings,
                   ),
@@ -383,7 +392,10 @@ class _HomeShellState extends State<HomeShell> {
                         onOpenFilesForBackendSession:
                             _openFilesForBackendTerminalSession,
                       ),
-                      PluginsTab(appState: widget.appState),
+                      if (_tab == _kPortsTabIndex)
+                        PortsTab(appState: widget.appState)
+                      else
+                        const SizedBox.shrink(),
                       SettingsTab(
                         appState: widget.appState,
                         settingsStore: widget.settingsStore,
@@ -406,80 +418,48 @@ class _HomeShellState extends State<HomeShell> {
       ),
       bottomNavigationBar: wide
           ? null
-          : NavigationBar(
-              selectedIndex: _tab,
-              onDestinationSelected: _selectTab,
-              destinations: destinations,
-            ),
-    );
-  }
-}
-
-class _WorkspaceAppBarTitle extends StatelessWidget {
-  final Workspace? currentWorkspace;
-  final VoidCallback onTap;
-
-  const _WorkspaceAppBarTitle({
-    required this.currentWorkspace,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cur = currentWorkspace;
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.md,
-          vertical: AppSpacing.xs,
-        ),
-        child: Row(
-          children: [
-            Icon(
-              cur == null ? Icons.folder_off_outlined : Icons.folder_open,
-              size: AppIconSize.md,
-            ),
-            const SizedBox(width: AppSpacing.sm),
-            Flexible(
-              child: Text(
-                cur?.label ?? '(choose workspace)',
-                overflow: TextOverflow.ellipsis,
+          : MediaQuery.withClampedTextScaling(
+              // Allow 70 logical pixels per label at normal scale so the
+              // longest destination fits the compact bar on narrow phones.
+              maxScaleFactor: (size.width / (70 * destinations.length)).clamp(
+                1.0,
+                double.infinity,
+              ),
+              child: NavigationBar(
+                selectedIndex: _tab,
+                onDestinationSelected: _selectTab,
+                destinations: destinations,
               ),
             ),
-            const Icon(Icons.arrow_drop_down),
-          ],
-        ),
-      ),
     );
   }
 }
 
-class _StaticAppBarTitle extends StatelessWidget {
+class _AppBarTitle extends StatelessWidget {
   final IconData icon;
   final String label;
+  final VoidCallback? onTap;
 
-  const _StaticAppBarTitle({required this.icon, required this.label});
+  const _AppBarTitle({required this.icon, required this.label, this.onTap});
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
+    final title = Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.md,
+        vertical: AppSpacing.xs,
+      ),
       child: Row(
         children: [
           Icon(icon, size: AppIconSize.md),
           const SizedBox(width: AppSpacing.sm),
           Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
+          if (onTap != null) const Icon(Icons.arrow_drop_down),
         ],
       ),
     );
+    return onTap == null ? title : InkWell(onTap: onTap, child: title);
   }
-}
-
-String _backendDisplayName(BackendTarget backend) {
-  final name = backend.name.trim();
-  if (name.isNotEmpty) return name;
-  return '${backend.host}:${backend.port}';
 }
 
 /// Connection banner. The brief calls out "WeChat-style":
@@ -663,10 +643,10 @@ class _ConnectionBannerState extends State<_ConnectionBanner> {
   }
 }
 
-class _WorkspaceBackendSheet extends StatelessWidget {
+class _BackendSheet extends StatelessWidget {
   final AppPersistedState state;
 
-  const _WorkspaceBackendSheet({required this.state});
+  const _BackendSheet({required this.state});
 
   @override
   Widget build(BuildContext context) {
@@ -674,48 +654,53 @@ class _WorkspaceBackendSheet extends StatelessWidget {
     final activeId = state.activeBackendId;
     final theme = Theme.of(context);
     return SafeArea(
-      child: Padding(
+      child: ListView(
+        shrinkWrap: true,
+        primary: false,
         padding: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(
-                AppSpacing.lg,
-                AppSpacing.sm,
-                AppSpacing.lg,
-                AppSpacing.xs,
-              ),
-              child: Text(
-                'Choose backend',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(
+              AppSpacing.lg,
+              AppSpacing.sm,
+              AppSpacing.lg,
+              AppSpacing.xs,
             ),
-            if (backends.isEmpty)
-              const Padding(
-                padding: EdgeInsets.all(AppSpacing.lg),
-                child: Text('No configured backends.'),
+            child: Text(
+              'Choose backend',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+          ),
+          if (backends.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(AppSpacing.lg),
+              child: Text('No configured backends.'),
+            ),
+          for (final backend in backends)
+            ListTile(
+              leading: Icon(switch (backend.transport) {
+                BackendTransport.websocket => Icons.dns_outlined,
+                BackendTransport.iroh => Icons.hub_outlined,
+              }),
+              title: Text(
+                backend.name.trim().isEmpty ? '(unnamed)' : backend.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
-            for (final backend in backends)
-              ListTile(
-                leading: const Icon(Icons.dns_outlined),
-                title: Text(backend.name.isEmpty ? '(unnamed)' : backend.name),
-                subtitle: Text(
-                  '${backend.host}:${backend.port}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppText.mono(
-                    fontSize: theme.textTheme.labelSmall?.fontSize,
-                  ),
+              subtitle: Text(
+                backend.endpointLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppText.mono(
+                  fontSize: theme.textTheme.labelSmall?.fontSize,
                 ),
-                trailing: backend.id == activeId
-                    ? Icon(Icons.check, color: theme.colorScheme.primary)
-                    : null,
-                onTap: () => Navigator.of(context).pop(backend),
               ),
-          ],
-        ),
+              trailing: backend.id == activeId
+                  ? Icon(Icons.check, color: theme.colorScheme.primary)
+                  : null,
+              onTap: () => Navigator.of(context).pop(backend),
+            ),
+        ],
       ),
     );
   }
@@ -820,7 +805,7 @@ class _WorkspaceSwitcherSheetState extends State<_WorkspaceSwitcherSheet> {
                           style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
                         Text(
-                          '${widget.backend.host}:${widget.backend.port}',
+                          widget.backend.endpointLabel,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: AppText.mono(

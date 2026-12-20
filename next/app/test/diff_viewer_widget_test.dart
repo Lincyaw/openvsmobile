@@ -12,7 +12,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mobilecode/app_state.dart';
 import 'package:mobilecode/backend_client.dart';
 import 'package:mobilecode/screens/diff_viewer.dart';
-import 'package:mobilecode/state/plugins_model.dart';
 
 Future<void> _pumpDiff(
   WidgetTester tester,
@@ -166,78 +165,4 @@ void main() {
       expect(find.text('No changes vs HEAD.'), findsOneWidget);
     },
   );
-
-  testWidgets('plugin command receives structured diff selection context', (
-    tester,
-  ) async {
-    final appState = AppState(client: BackendClient());
-    addTearDown(appState.dispose);
-    appState.plugins.debugSeed([
-      const PluginInfo(
-        id: 'p',
-        name: 'Plugin',
-        version: '1.0.0',
-        state: PluginWireState.running,
-        crashReason: null,
-        panels: [],
-        commands: [PluginCommandStub(id: 'p.act', title: 'Act')],
-      ),
-    ]);
-    Map<String, dynamic>? rpcParams;
-    appState.plugins.debugRpcOverride = (method, params) async {
-      if (method == 'plugin.invokeCommand') rpcParams = params;
-      return <String, dynamic>{'ok': true};
-    };
-
-    await _pumpDiff(tester, appState, {
-      'baseSha': 'aaaa',
-      'headSha': 'bbbb',
-      'isBinary': false,
-      'hunks': [
-        {
-          'oldStart': 1,
-          'oldLines': 2,
-          'newStart': 1,
-          'newLines': 3,
-          'lines': [
-            {'kind': 'context', 'text': 'unchanged 1'},
-            {'kind': 'del', 'text': 'removed line'},
-            {'kind': 'add', 'text': 'added line A'},
-          ],
-        },
-      ],
-    });
-
-    final selectable = tester.widget<SelectableText>(
-      find.widgetWithText(SelectableText, 'added line A'),
-    );
-    selectable.onSelectionChanged!(
-      const TextSelection(baseOffset: 0, extentOffset: 5),
-      SelectionChangedCause.longPress,
-    );
-    await tester.pump();
-
-    await tester.tap(
-      find.byKey(const ValueKey<String>('selection-plugin-actions')),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Plugin: Act'));
-    await tester.pumpAndSettle();
-
-    expect(rpcParams?['id'], 'p');
-    expect(rpcParams?['commandId'], 'p.act');
-    final args = rpcParams?['args'] as Map<String, dynamic>;
-    final selection = args['selection'] as Map<String, dynamic>;
-    expect(selection['source'], 'diff');
-    expect(selection['workspaceId'], 'ws-1');
-    expect(selection['path'], 'lib/foo.dart');
-    expect(selection['relativePath'], 'lib/foo.dart');
-    expect(selection['text'], 'added');
-    expect(selection['diffLineKind'], 'add');
-    expect(selection['oldRange'], isNull);
-    final newRange = selection['newRange'] as Map<String, dynamic>;
-    expect(newRange['start'], {'line': 2, 'column': 1});
-    expect(newRange['end'], {'line': 2, 'column': 6});
-    expect(newRange['endExclusive'], isTrue);
-  });
 }

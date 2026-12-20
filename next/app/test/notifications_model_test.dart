@@ -32,7 +32,6 @@ AppNotification _make({
   String title = 'hi',
   String? body,
   NotificationSpoken? spoken,
-  NotificationReply? reply,
   int? timestamp,
   String? groupKey,
   String? supersededBy,
@@ -45,7 +44,6 @@ AppNotification _make({
   title: title,
   body: body,
   spoken: spoken,
-  reply: reply,
   timestamp: timestamp ?? DateTime.now().millisecondsSinceEpoch,
   groupKey: groupKey,
   supersededBy: supersededBy,
@@ -64,7 +62,7 @@ NotificationsModel _model({String deviceId = 'this-device'}) {
 
 void main() {
   group('parse', () {
-    test('preserves spoken and reply metadata', () {
+    test('preserves spoken text in older notifications', () {
       final n = AppNotification.fromJson({
         'id': 'n1',
         'source': 'agent',
@@ -86,13 +84,6 @@ void main() {
 
       expect(n.spoken?.body, 'Agent finished with one warning');
       expect(n.spoken?.detail, 'Open details to review');
-      expect(n.reply?.event, 'reply');
-      expect(n.reply?.context, {'runId': 'r1'});
-      expect(n.reply?.placeholder, 'Reply to agent');
-      expect(n.reply?.confirmRequired, isTrue);
-      final target = n.reply?.target as PluginNotificationReplyTarget;
-      expect(target.pluginId, 'agent');
-      expect(target.panelId, 'home');
     });
   });
 
@@ -209,32 +200,6 @@ void main() {
       m.onShow(_make(id: '2', source: 'alpha'));
       m.onShow(_make(id: '3', source: 'alpha'));
       expect(m.knownSources, ['alpha', 'zeta']);
-    });
-  });
-
-  group('reply', () {
-    test('sends notification.reply for a replyable notification', () async {
-      final client = _RecordingBackendClient({});
-      final errors = <String>[];
-      final m = NotificationsModel(
-        client: client,
-        deviceId: () => 'phone',
-        reportError: errors.add,
-      );
-      m.onShow(
-        _make(
-          id: 'n1',
-          reply: const NotificationReply(
-            target: PluginNotificationReplyTarget(pluginId: 'agent'),
-          ),
-        ),
-      );
-
-      await m.reply('n1', 'continue');
-
-      expect(errors, isEmpty);
-      expect(client.calls.single.method, 'notification.reply');
-      expect(client.calls.single.params, {'id': 'n1', 'text': 'continue'});
     });
   });
 

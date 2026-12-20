@@ -861,19 +861,13 @@ String _backendEndpointLabel(BackendTarget target) =>
     switch (target.transport) {
       BackendTransport.websocket =>
         target.host.isEmpty ? 'websocket' : '${target.host}:${target.port}',
-      BackendTransport.iroh => 'Iroh ${_shortIrohLabel(target)}',
+      BackendTransport.iroh => 'Iroh ${target.shortIrohLabel}',
     };
 
 String _terminalCountLabel(int count) {
   if (count == 0) return 'No terminals';
   if (count == 1) return '1 terminal';
   return '$count terminals';
-}
-
-String _shortIrohLabel(BackendTarget target) {
-  final raw = (target.irohEndpointId ?? target.irohTicket ?? '').trim();
-  if (raw.isEmpty) return 'ticket';
-  return raw.substring(0, raw.length < 12 ? raw.length : 12);
 }
 
 Map<String, int> _backendNameCounts(List<BackendTerminalGroup> groups) {

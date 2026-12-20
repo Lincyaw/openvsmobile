@@ -1,16 +1,4 @@
-// Single source of truth for "is `target` inside the directory `root`?"
-//
-// Used by:
-//   * `ActiveWorkspace.assertContains` (workspace.ts) — `fs.*` RPC
-//     isolation; called after `fs.realpath` so symlinks can't escape.
-//   * `validateFileUrlsAgainstWorkspace` (plugins/ui.ts) — Batch-3
-//     `file://` URL gate; also realpath-resolves before calling here.
-//
-// Both call sites use the same separator-guard convention so a partial
-// prefix like `/srv/work` cannot falsely match `/srv/workroot`. Keeping
-// the comparison in one helper prevents the two from drifting and the
-// security boundary degrading silently.
-
+// The separator check keeps a sibling like /srv/workroot outside /srv/work.
 import { sep } from "node:path";
 
 /// `true` when `target` is the directory `root` itself OR strictly

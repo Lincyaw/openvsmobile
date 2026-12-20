@@ -211,11 +211,7 @@ class _FilesTabState extends State<FilesTab> {
       if (!mounted) return;
       navigator.push(
         MaterialPageRoute<void>(
-          builder: (_) => FileViewerScreen(
-            path: absPath,
-            content: content,
-            appState: widget.appState,
-          ),
+          builder: (_) => FileViewerScreen(path: absPath, content: content),
         ),
       );
     } catch (e) {
@@ -267,11 +263,7 @@ class _FilesTabState extends State<FilesTab> {
       if (!mounted) return;
       navigator.push(
         MaterialPageRoute<void>(
-          builder: (_) => FileViewerScreen(
-            path: node.path,
-            content: content,
-            appState: widget.appState,
-          ),
+          builder: (_) => FileViewerScreen(path: node.path, content: content),
         ),
       );
     } catch (e) {

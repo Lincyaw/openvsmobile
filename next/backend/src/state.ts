@@ -32,10 +32,6 @@ import {
   NotificationStore,
 } from "./notifications.js";
 import { TokenStore } from "./tokenStore.js";
-import type {
-  PluginHost,
-  PluginStateChange,
-} from "./plugins/host.js";
 
 /// Each authenticated WebSocket registers a Subscriber. The connection is
 /// responsible for unregistering when the socket closes.
@@ -49,15 +45,10 @@ import type {
 /// `notificationsSubscribed` toggles via `notification.subscribe` /
 /// `unsubscribe`. The fan-out helper consults it on every emit so a freshly-
 /// authenticated connection that hasn't subscribed receives nothing.
-///
-/// `pluginsSubscribed` is the same pattern for `plugin.stateChanged` pushes;
-/// off by default so a connection that doesn't care about the plugin surface
-/// (e.g. an older client) doesn't get the frames.
 export interface Subscriber {
   readonly ws: WebSocket;
   notificationDeviceId?: string;
   notificationsSubscribed?: boolean;
-  pluginsSubscribed?: boolean;
   webPreview?: TerminalWebPreview;
   /// Per-connection terminal subscription. `true` (or unset, see default
   /// below) means subscribe-all — every `terminal.data` / `terminal.exit`
@@ -84,12 +75,6 @@ export interface ProcessStateOptions {
   /// undefined and `tokenStore.ts` resolves from $OPENVSMOBILE_TOKENS_DB
   /// or the default `~/.config/openvsmobile-next/tokens.db`.
   tokensDbPath?: string;
-  /// Plugin host. Optional so unit tests that exercise non-plugin RPCs
-  /// can construct a bare ProcessState without spinning up a host. The
-  /// production wiring in index.ts always supplies one; UI-related
-  /// handlers (`ui.subscribe`, `ui.event`) check for presence and surface
-  /// `notReady` when the host is missing.
-  pluginHost?: PluginHost;
   /// Multiplexer probe result. When provided and zellij-backed, new
   /// terminals are spawned through `zellij attach --create` so they
   /// survive a backend restart. Defaults to `{ kind: "none" }` — every
@@ -103,12 +88,6 @@ export interface ProcessStateOptions {
   /// (currently `terminal.listExternalSessions`). Production leaves this
   /// undefined and the real `execFile`-backed runner kicks in.
   execRunner?: ExecRunner;
-}
-
-export interface AttachPluginHostFanOut {
-  /// `plugin.stateChanged` fan-out target. The host calls this on every
-  /// state transition; ProcessState filters down to subscribed peers.
-  readonly emitStateChanged: (change: PluginStateChange) => void;
 }
 
 export class ProcessState {
@@ -141,13 +120,8 @@ export class ProcessState {
   /// history, and notification GC must not touch tokens.
   public readonly tokenStore: TokenStore;
 
-  /// Plugin host reference. Optionally seeded via the constructor
-  /// (`new ProcessState({ pluginHost })`) for unit tests; production
-  /// wires it via late assignment in `index.ts` because the host needs
-  /// `state.broadcastPluginStateChanged` for its `onStateChanged` hook
-  /// (chicken-and-egg). `rpc.ts` reaches for this via
-  /// `ctx.state.pluginHost` to satisfy `plugin.*` and `ui.*` handlers.
-  public pluginHost: PluginHost | null = null;
+  /// HTTP and RPC share one listener. Exclude it from port discovery.
+  public rpcPort?: number;
 
   /// Probe result captured at construction. `listExternalSessions` short-
   /// circuits to an empty array when the multiplexer is "none" — there's
@@ -161,7 +135,6 @@ export class ProcessState {
   private readonly subscribers = new Set<Subscriber>();
 
   constructor(opts: ProcessStateOptions = {}) {
-    this.pluginHost = opts.pluginHost ?? null;
     const storeOpts = opts.notificationDbPath
       ? { dbPath: opts.notificationDbPath }
       : {};
@@ -313,11 +286,6 @@ export class ProcessState {
         ws.model.removeSubscriber(s.ws);
       }
     }
-    // Same shape for the UI panel fan-out — a dropped socket must not
-    // continue receiving `ui.tree` pushes.
-    if (this.pluginHost !== null) {
-      this.pluginHost.uiUnsubscribe(s.ws);
-    }
   }
 
   /// Broadcast a workspace.closed notification to every subscriber. Used both
@@ -342,9 +310,7 @@ export class ProcessState {
   /// Single fan-out helper. Walks the subscriber set and sends `params`
   /// under `method` to every peer for which `predicate` returns true
   /// (default: every peer). Per-namespace gates collapse into one-line
-  /// predicates at the call site — see `broadcastWorkspaceClosed`,
-  /// `broadcastPluginStateChanged`, and the notification / terminal
-  /// fan-out wiring above.
+  /// predicates at the call site for workspace, notification and terminal events.
   public broadcast(
     method: string,
     params: unknown,
@@ -468,17 +434,6 @@ export class ProcessState {
   /// refuse double-adoption per the task brief.
   public isExternalSessionAdopted(sessionName: string): boolean {
     return this.terminals.externalSessionIds().includes(sessionName);
-  }
-
-  /// `plugin.stateChanged` fan-out — same per-subscriber subscription
-  /// gate as the notification surface. Exposed for the host to call via
-  /// the `onStateChanged` constructor hook (see `index.ts`).
-  public broadcastPluginStateChanged(change: PluginStateChange): void {
-    this.broadcast(
-      "plugin.stateChanged",
-      change,
-      (sub) => sub.pluginsSubscribed === true,
-    );
   }
 }
 

@@ -416,10 +416,6 @@ void main() {
     });
 
     testWidgets('Settings tab renders focused inset sections', (tester) async {
-      // Batch 2 visual rework: each grouped section renders through the
-      // same InsetSection primitive the plugin UI renderer uses for
-      // UiSection { variant: 'inset' }. Locking the widget type prevents
-      // a silent regression to a flat ListView of tiles.
       await pumpTab(tester, mode: ThemeMode.system, onChanged: (_) async {});
       // Four InsetSection groups, identified by their surface keys, must
       // be present so the visual primitive doesn't silently regress.

@@ -28,9 +28,7 @@ import {
   writeAuthError,
 } from "./senderAuth.js";
 
-/// Hard cap on POST /notify body size — 1 MiB. Body validation already caps
-/// the markdown body at 16 KB, but the full payload (including widget JSON)
-/// gets a wider ceiling so plugins can ship rich panels.
+/// The full payload can include structured fields alongside the 16 KiB body.
 const MAX_BODY_BYTES = 1 * 1024 * 1024;
 
 export interface NotifyHttpDeps {

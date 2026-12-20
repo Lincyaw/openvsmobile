@@ -11,8 +11,7 @@
 //   * The "+ New" row at the bottom does not respond to long-press.
 //
 // We don't need a live backend: AppState exposes `debugSeedTerminals` /
-// `debugInjectTerminalOutput` as test seams, matching the pattern used by
-// `PluginsModel.debugSeed` in plugins_tab_widget_test.dart.
+// `debugInjectTerminalOutput` as test seams.
 
 import 'dart:convert';
 import 'dart:typed_data';

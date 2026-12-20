@@ -216,11 +216,11 @@ void main() {
     final nav = tester.widget<NavigationBar>(find.byType(NavigationBar));
     expect(nav.destinations.length, 4);
 
-    // Verify labels and order — Files / Terminal / Plugins / Settings.
+    // Verify labels and order — Files / Terminal / Ports / Settings.
     final labels = nav.destinations
         .map((d) => (d as NavigationDestination).label)
         .toList();
-    expect(labels, ['Files', 'Terminal', 'Plugins', 'Settings']);
+    expect(labels, ['Files', 'Terminal', 'Ports', 'Settings']);
 
     // Verify the unselected icons match the spec (Material outlined family).
     final icons = nav.destinations
@@ -229,7 +229,7 @@ void main() {
     expect(icons, [
       Icons.folder_outlined,
       Icons.terminal_outlined,
-      Icons.extension_outlined,
+      Icons.lan_outlined,
       Icons.settings_outlined,
     ]);
 
@@ -256,11 +256,10 @@ void main() {
     expect(find.text('Diagnostics'), findsOneWidget);
     expect(find.text('About'), findsOneWidget);
 
-    // Plugins tab — empty plugins list renders the empty state.
-    await tester.tap(find.byIcon(Icons.extension_outlined));
+    // The Ports tab replaces the Settings body with port forwarding.
+    await tester.tap(find.byIcon(Icons.lan_outlined));
     await tester.pumpAndSettle();
-    // The Plugins empty state mentions the filesystem install location;
-    // Settings tiles ("Backend servers" etc.) should not be on screen now.
+    expect(find.text('Open port'), findsOneWidget);
     expect(find.text('Backend servers'), findsNothing);
     expect(find.text('About'), findsNothing);
 
@@ -325,7 +324,7 @@ void main() {
     expect(find.text('Connecting to home…'), findsNothing);
     expect(find.text('Terminal'), findsWidgets);
 
-    await tester.tap(find.byIcon(Icons.extension_outlined));
+    await tester.tap(find.byIcon(Icons.lan_outlined));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pump();

@@ -12,7 +12,7 @@ typedef PanelCall = Future<dynamic> Function(String, Map<String, dynamic>);
 class WebPanel {
   WebPanel(this.id, this._call);
 
-  final String id;
+  final String? id;
   final PanelCall _call;
   final _sockets = <String, Socket>{};
   final _versions = <String, int>{};
@@ -66,7 +66,7 @@ class WebPanel {
     if (_closed || _port == null) return;
     final epoch = ++_epoch;
     final result = await _call('terminal.web.open', {
-      'sessionId': id,
+      'sessionId': ?id,
       'port': _port,
       'https': _https,
     });

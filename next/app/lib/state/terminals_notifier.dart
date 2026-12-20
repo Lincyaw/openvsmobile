@@ -111,7 +111,7 @@ class TerminalsNotifier extends ChangeNotifier {
 
   WebPanel? _web;
 
-  WebPanel createWebPanel(String sessionId) {
+  WebPanel createWebPanel([String? sessionId]) {
     _web?.close();
     final panel = WebPanel(sessionId, _client.call);
     _web = panel;

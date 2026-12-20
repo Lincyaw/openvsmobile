@@ -1,8 +1,0 @@
-{
-  "id": "uimodals",
-  "name": "UI modals fixture",
-  "version": "0.0.0",
-  "entry": { "kind": "node", "path": "index.js" },
-  "activation": ["onStartup"],
-  "capabilities": { "ui": true }
-}

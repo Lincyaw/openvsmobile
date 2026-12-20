@@ -19,7 +19,7 @@ import type { WebSocket } from "ws";
 import { listDirAt, readFileAt } from "./workspace.js";
 import type { ProcessState, Subscriber } from "./state.js";
 import { findFiles } from "./findFiles.js";
-import { PluginHostError } from "./plugins/host.js";
+import { listListeningPorts } from "./ports.js";
 import { safeSend } from "./wsSend.js";
 import { register as registerGitHandlers } from "./rpcHandlers/gitHandlers.js";
 import { register as registerAgentHookHandlers } from "./rpcHandlers/agentHookHandlers.js";
@@ -62,31 +62,12 @@ export const RPC_ERR = {
   invalidParams: -32602,
   internal: -32603,
   // Custom range (-32000 to -32099 reserved by the spec for application use)
-  /// -32001: the caller has not been granted the capability they requested.
-  /// Reserved for the runtime-revocation path (declared-but-revoked capability)
-  /// that will surface from `src/plugins/host.ts` once C2 lands. The
-  /// manifest-never-declared path uses -32011 (`capabilityNotDeclared`)
-  /// instead. Currently no call sites — leave defined so the wire contract
-  /// is stable when C2 ships.
-  capabilityDenied: -32001,
   /// -32002: authentication has not happened yet or the token is wrong.
   unauthorized: -32002,
   /// -32003: requested resource exists but the server is not ready to serve
   /// it yet (e.g. workspace model still initializing). Distinct from
   /// invalidParams so the client can choose to retry.
   notReady: -32003,
-  /// -32011: a plugin called a host RPC that requires a capability it
-  /// did not declare in `plugin.json`. Distinct from -32001
-  /// (`capabilityDenied`, reserved for runtime denials after a
-  /// declared-but-revoked capability lands in C2); -32011 specifically
-  /// means "the manifest never asked for this". See
-  /// docs/design/mobile-code-platform.md §3.2 and CLAUDE.md.
-  capabilityNotDeclared: -32011,
-  // -32010..-32019 was speculatively reserved for the notification
-  // namespace; only -32010 (`notificationNotFound`) ever landed there
-  // and it has since been removed. The plugin host now uses -32011 per
-  // §3.2 of the design doc. Re-add a notification code here if a future
-  // RPC needs the distinction.
 } as const;
 
 export class RpcError extends Error {
@@ -685,10 +666,21 @@ methods.set("terminal.adoptExternalSession", (ctx, params) => {
   };
 });
 
+methods.set("ports.list", async (ctx) => {
+  try {
+    const ports = await listListeningPorts();
+    return { ports: ports.filter((port) => port !== ctx.state.rpcPort) };
+  } catch {
+    throw new RpcError(RPC_ERR.notReady, "Port discovery unavailable");
+  }
+});
+
+// The Ports tab has no PTY. Terminal links retain their session checks.
 methods.set("terminal.web.open", (ctx, params) => {
   const p = asBag(params);
-  const sessionId = requireString(p, "sessionId");
-  findTerminal(ctx, sessionId);
+  const sessionId =
+    p.sessionId === undefined ? undefined : requireString(p, "sessionId");
+  if (sessionId !== undefined) findTerminal(ctx, sessionId);
   const sub = requireSubscriber(ctx);
   const preview = new TerminalWebPreview(
     sessionId,
@@ -712,7 +704,9 @@ for (const action of ["connect", "write", "close", "dispose"]) {
       web.close();
       sub.webPreview = undefined;
     } else {
-      if (action === "connect") findTerminal(ctx, web.sessionId);
+      if (action === "connect" && web.sessionId !== undefined) {
+        findTerminal(ctx, web.sessionId);
+      }
       await web.channel(ctx.ws, action, requireString(p, "stream"), p.data);
     }
     return {};
@@ -780,184 +774,11 @@ export function requireStringArray(p: ParamBag, key: string): string[] {
   return out;
 }
 
-
-// ---- UI descriptor protocol (design §4.3, issue #59) ----
-//
-// `ui.tree` pushes originate from the plugin host's UiPanelRegistry. The
-// `ui.subscribe` handler registers the connection's socket for fan-out
-// and replays the current set of active panels on the next microtask so
-// the subscribe RESPONSE arrives first; `ui.event` forwards user
-// interactions from the app into the owning plugin via a host→plugin
-// JSON-RPC request. Connection-close unsubscribes are wired through
-// `ProcessState.removeSubscriber`.
-
-methods.set("ui.subscribe", (ctx) => {
-  const host = ctx.state.pluginHost;
-  if (host === null) {
-    throw new RpcError(
-      RPC_ERR.notReady,
-      "ui.subscribe: plugin host not initialized on this backend",
-    );
-  }
-  host.ui.subscribe(ctx.ws);
-  const snaps = host.ui.activePanels();
-  const sock = ctx.ws;
-  queueMicrotask(() => {
-    for (const snap of snaps) {
-      sendNotification(sock, "ui.tree", snap);
-    }
-  });
-  return { ok: true };
-});
-
-methods.set("ui.unsubscribe", (ctx) => {
-  const host = ctx.state.pluginHost;
-  if (host === null) return {};
-  host.ui.unsubscribe(ctx.ws);
-  return {};
-});
-
-methods.set("ui.event", (ctx, params) => {
-  const host = ctx.state.pluginHost;
-  if (host === null) {
-    throw new RpcError(
-      RPC_ERR.notReady,
-      "ui.event: plugin host not initialized on this backend",
-    );
-  }
-  const p = asBag(params);
-  const pluginId = requireString(p, "pluginId");
-  const panelId = requireString(p, "panelId");
-  const nodeId = requireString(p, "nodeId");
-  const type = requireString(p, "type");
-  const payload = p.payload;
-  // `dispatchUiEvent` throws Error-with-`code` shapes for known failures
-  // (unknown plugin, plugin not active, capability not declared); they
-  // propagate through `dispatch`'s catch into JSON-RPC error frames.
-  // Re-wrap into RpcError for a consistent error type at the boundary.
-  try {
-    const arg: Parameters<typeof host.dispatchUiEvent>[0] = {
-      pluginId,
-      panelId,
-      nodeId,
-      type,
-    };
-    if (payload !== undefined) arg.payload = payload;
-    host.dispatchUiEvent(arg);
-  } catch (err) {
-    if (err && typeof err === "object" && "code" in err) {
-      const e = err as { code: number; message?: string };
-      throw new RpcError(e.code, e.message ?? "ui.event failed");
-    }
-    throw err;
-  }
-  return {};
-});
-
-
-// ---- Plugin host ----
-//
-// Frontend surface for the plugin host. Subscription is per-connection — a
-// peer that hasn't called `plugin.subscribe` doesn't receive
-// `plugin.stateChanged` pushes. The host itself owns activation, kill
-// semantics, persistence, and host→plugin command.invoke routing; the
-// handlers here are thin glue that translates between RPC params and the
-// host's public methods.
-
-export const METHOD_PLUGIN_SUBSCRIBE = "plugin.subscribe";
-export const METHOD_PLUGIN_UNSUBSCRIBE = "plugin.unsubscribe";
-
-function requirePluginHost(ctx: RpcContext): NonNullable<RpcContext["state"]["pluginHost"]> {
-  const host = ctx.state.pluginHost;
-  if (host === null) {
-    throw new RpcError(RPC_ERR.notReady, "plugin host not initialized");
-  }
-  return host;
-}
-
-/// Translate the host's PluginHostError into a wire RpcError so the
-/// JSON-RPC error code travels through unchanged. Anything else
-/// bubbles up to dispatch as an internal error.
-function rethrowPluginError(err: unknown): never {
-  if (err instanceof PluginHostError) {
-    throw new RpcError(err.code, err.message);
-  }
-  throw err;
-}
-
-methods.set(METHOD_PLUGIN_SUBSCRIBE, (ctx) => {
-  const sub = requireSubscriber(ctx);
-  sub.pluginsSubscribed = true;
-  return { ok: true };
-});
-
-methods.set(METHOD_PLUGIN_UNSUBSCRIBE, (ctx) => {
-  const sub = requireSubscriber(ctx);
-  sub.pluginsSubscribed = false;
-  return { ok: true };
-});
-
-methods.set("plugin.list", (ctx) => {
-  const host = requirePluginHost(ctx);
-  return { plugins: host.listInfo() };
-});
-
-methods.set("plugin.enable", async (ctx, params) => {
-  const host = requirePluginHost(ctx);
-  const p = asBag(params);
-  const id = requireString(p, "id");
-  try {
-    await host.enable(id);
-  } catch (err) {
-    rethrowPluginError(err);
-  }
-  return { ok: true };
-});
-
-methods.set("plugin.disable", async (ctx, params) => {
-  const host = requirePluginHost(ctx);
-  const p = asBag(params);
-  const id = requireString(p, "id");
-  try {
-    await host.disable(id);
-  } catch (err) {
-    rethrowPluginError(err);
-  }
-  return { ok: true };
-});
-
-methods.set("plugin.log", async (ctx, params) => {
-  const host = requirePluginHost(ctx);
-  const p = asBag(params);
-  const id = requireString(p, "id");
-  const maxBytes = optionalPositiveInt(p, "maxBytes") ?? 32 * 1024;
-  try {
-    return await host.readLogTail(id, maxBytes);
-  } catch (err) {
-    rethrowPluginError(err);
-  }
-});
-
-methods.set("plugin.invokeCommand", async (ctx, params) => {
-  const host = requirePluginHost(ctx);
-  const p = asBag(params);
-  const id = requireString(p, "id");
-  const commandId = requireString(p, "commandId");
-  // `args` is opaque from the host's view — passed through untouched to
-  // the plugin's `command.invoke` handler. Missing / null is fine; we
-  // don't gate on shape.
-  const args = p.args;
-  let result: unknown;
-  try {
-    result = await host.invokeCommand(id, commandId, args);
-  } catch (err) {
-    rethrowPluginError(err);
-  }
-  // The plugin may legitimately respond with no result (e.g. for a
-  // fire-and-forget command). Surface that as an empty result object so
-  // the wire shape stays `{ result?: any }`.
-  return result === undefined ? {} : { result };
-});
+// v0.4.16 clients request all three on startup. Return an empty catalog
+// during the transition so those clients finish loading. No state is kept.
+methods.set("plugin.list", () => ({ plugins: [] }));
+methods.set("plugin.subscribe", () => ({ ok: true }));
+methods.set("ui.subscribe", () => ({ ok: true }));
 
 // -------- 6. Entry points --------
 

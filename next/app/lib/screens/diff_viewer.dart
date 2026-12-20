@@ -21,9 +21,7 @@
 import 'package:flutter/material.dart';
 
 import '../app_state.dart';
-import '../selection_context.dart';
 import '../ui/app_tokens.dart';
-import 'selection_plugin_action_button.dart';
 
 /// Signature of the diff fetch the viewer uses. Production wires this to
 /// `AppState.gitDiff`; widget tests inject a fake to render against a
@@ -58,12 +56,9 @@ class DiffViewerScreen extends StatefulWidget {
 class _DiffViewerScreenState extends State<DiffViewerScreen> {
   Future<Map<String, dynamic>>? _future;
 
-  String get _selectionSourceId => SelectionContext.diffSourceId(widget.path);
-
   @override
   void initState() {
     super.initState();
-    widget.appState.clearSelectionContext();
     final fetch = widget.diffOverride ?? widget.appState.gitDiff;
     _future = fetch(workspaceId: widget.workspaceId, path: widget.path);
   }
@@ -73,26 +68,8 @@ class _DiffViewerScreenState extends State<DiffViewerScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path ||
         oldWidget.appState != widget.appState) {
-      oldWidget.appState.clearSelectionContext(
-        sourceId: SelectionContext.diffSourceId(oldWidget.path),
-      );
-      widget.appState.clearSelectionContext();
       final fetch = widget.diffOverride ?? widget.appState.gitDiff;
       _future = fetch(workspaceId: widget.workspaceId, path: widget.path);
-    }
-  }
-
-  @override
-  void dispose() {
-    widget.appState.clearSelectionContext(sourceId: _selectionSourceId);
-    super.dispose();
-  }
-
-  void _onSelectionContextChanged(SelectionContext? selection) {
-    if (selection == null) {
-      widget.appState.clearSelectionContext(sourceId: _selectionSourceId);
-    } else {
-      widget.appState.setSelectionContext(selection);
     }
   }
 
@@ -103,7 +80,6 @@ class _DiffViewerScreenState extends State<DiffViewerScreen> {
       appBar: AppBar(
         title: Text(filename, overflow: TextOverflow.ellipsis),
         actions: [
-          SelectionPluginActionButton(appState: widget.appState),
           IconButton(
             tooltip: 'Show full path',
             icon: const Icon(Icons.info_outline),
@@ -144,12 +120,7 @@ class _DiffViewerScreenState extends State<DiffViewerScreen> {
               message: 'No response from backend',
             );
           }
-          return _DiffBody(
-            path: widget.path,
-            workspaceId: widget.workspaceId,
-            data: data,
-            onSelectionContextChanged: _onSelectionContextChanged,
-          );
+          return _DiffBody(path: widget.path, data: data);
         },
       ),
     );
@@ -158,15 +129,8 @@ class _DiffViewerScreenState extends State<DiffViewerScreen> {
 
 class _DiffBody extends StatelessWidget {
   final String path;
-  final String workspaceId;
   final Map<String, dynamic> data;
-  final ValueChanged<SelectionContext?>? onSelectionContextChanged;
-  const _DiffBody({
-    required this.path,
-    required this.workspaceId,
-    required this.data,
-    this.onSelectionContextChanged,
-  });
+  const _DiffBody({required this.path, required this.data});
 
   @override
   Widget build(BuildContext context) {
@@ -215,12 +179,7 @@ class _DiffBody extends StatelessWidget {
             itemBuilder: (context, i) {
               if (i.isEven) {
                 final hunk = hunks[i ~/ 2];
-                return _HunkCard(
-                  path: path,
-                  workspaceId: workspaceId,
-                  hunk: hunk,
-                  onSelectionContextChanged: onSelectionContextChanged,
-                );
+                return _HunkCard(hunk: hunk);
               }
               final prev = hunks[(i - 1) ~/ 2];
               final next = hunks[(i + 1) ~/ 2];
@@ -324,16 +283,8 @@ class _DiffHeader extends StatelessWidget {
 }
 
 class _HunkCard extends StatelessWidget {
-  final String path;
-  final String workspaceId;
   final _Hunk hunk;
-  final ValueChanged<SelectionContext?>? onSelectionContextChanged;
-  const _HunkCard({
-    required this.path,
-    required this.workspaceId,
-    required this.hunk,
-    this.onSelectionContextChanged,
-  });
+  const _HunkCard({required this.hunk});
 
   @override
   Widget build(BuildContext context) {
@@ -388,12 +339,9 @@ class _HunkCard extends StatelessWidget {
           ),
           for (final row in rows)
             _DiffLineRow(
-              path: path,
-              workspaceId: workspaceId,
               oldLine: row.oldLine,
               newLine: row.newLine,
               line: row.line,
-              onSelectionContextChanged: onSelectionContextChanged,
             ),
         ],
       ),
@@ -402,19 +350,13 @@ class _HunkCard extends StatelessWidget {
 }
 
 class _DiffLineRow extends StatelessWidget {
-  final String path;
-  final String workspaceId;
   final int? oldLine;
   final int? newLine;
   final _DiffLine line;
-  final ValueChanged<SelectionContext?>? onSelectionContextChanged;
   const _DiffLineRow({
-    required this.path,
-    required this.workspaceId,
     required this.oldLine,
     required this.newLine,
     required this.line,
-    this.onSelectionContextChanged,
   });
 
   @override
@@ -468,20 +410,6 @@ class _DiffLineRow extends StatelessWidget {
             child: SelectableText(
               line.text,
               style: AppText.monoCode(context).copyWith(color: fg),
-              onSelectionChanged: (selection, _) {
-                onSelectionContextChanged?.call(
-                  SelectionContext.fromDiffLineOffsets(
-                    path: path,
-                    lineText: line.text,
-                    lineKind: line.kind,
-                    oldLine: oldLine,
-                    newLine: newLine,
-                    baseOffset: selection.baseOffset,
-                    extentOffset: selection.extentOffset,
-                    workspaceId: workspaceId,
-                  ),
-                );
-              },
             ),
           ),
         ],

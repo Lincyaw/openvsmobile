@@ -12,7 +12,6 @@ import { Connection } from "./connection.js";
 import { ProcessState } from "./state.js";
 import { handleNotifyHttp } from "./notifyHttp.js";
 import { HookHandler } from "./hookHttp.js";
-import { PluginHost } from "./plugins/host.js";
 import { ensureZellijOnPath, probeMultiplexer } from "./multiplexer.js";
 import { TerminalPersistence } from "./terminalPersistence.js";
 import {
@@ -29,10 +28,6 @@ import {
 } from "./irohTransport.js";
 
 const DEFAULT_PORT = 7860;
-// Plugin shutdown uses a SIGTERM -> grace -> SIGKILL path with a 10s default
-// grace window. The backend hard deadline must be longer than that; otherwise
-// normal systemd stop/restart turns into exit(1), which systemd treats as a
-// crash and loops until StartLimitBurst is hit.
 const SHUTDOWN_HARD_EXIT_MS = 15_000;
 
 function parsePort(): number {
@@ -94,49 +89,6 @@ async function main(): Promise<void> {
   if (ntfySender !== null) {
     state.notificationHub.attachNtfySender(ntfySender);
   }
-
-  // Plugin host. Discovers plugins on disk and spawns the ones with
-  // `onStartup` activation; calls from plugins are capability-gated
-  // before reaching any host method. The frontend reaches the host
-  // through the `plugin.*` RPCs in `rpc.ts`; state transitions fan out
-  // through `plugin.stateChanged`. UI descriptor pushes (`ui.tree`)
-  // also flow through the host. Late-assigned to `state` because the
-  // host's `onStateChanged` needs `state.broadcastPluginStateChanged`
-  // (chicken-and-egg). See docs/design/mobile-code-platform.md §3.
-  const pluginHost = new PluginHost({
-    onStateChanged: (change) => state.broadcastPluginStateChanged(change),
-    // Active-workspace lookup for Batch-3 `file://` URL gating in
-    // `ui.render`. The host invokes this on every render carrying an
-    // `Image` / `Avatar` with a `file://` src; resolves to the same
-    // path the read-only `fs.*` RPCs rely on for isolation.
-    workspaceRootResolver: () => state.workspaces.current()?.root ?? null,
-    // Phase-0 repo-aware plugin surface: backs the `workspace.current`
-    // plugin-host RPC with the registry's current workspace. Projected
-    // down to the SDK's `WorkspaceRef` shape (id / root / label) so
-    // `createdAt` doesn't leak into the plugin contract.
-    workspaceResolver: () => {
-      const ws = state.workspaces.current();
-      if (ws === null) return null;
-      return { id: ws.id, root: ws.root, label: ws.label };
-    },
-    // Phase-6A `notify.show`: plugins fire user-facing notifications
-    // through the existing §4.5 store + client fan-out. The host has
-    // already overridden `input.source` to the plugin id before
-    // calling us, so `publish` runs unchanged.
-    notificationPublisher: (input) => state.notificationHub.publish(input),
-  });
-  // Phase-0 fan-out: when the user switches workspaces, push
-  // `workspace.activated` to every active plugin process so repo-aware
-  // plugins react without polling. Wired here (not in ProcessState's
-  // constructor) because the registry is owned by ProcessState but the
-  // host is constructed afterwards.
-  state.workspaces.setActivatedHook((ws) => {
-    pluginHost.fanOutWorkspaceActivated(
-      ws === null ? null : { id: ws.id, root: ws.root, label: ws.label },
-    );
-  });
-  state.pluginHost = pluginHost;
-  await pluginHost.start();
 
   const hookHandler = new HookHandler({
     expectedToken: token,
@@ -217,6 +169,7 @@ async function main(): Promise<void> {
     const addr = httpServer.address();
     const boundPort =
       typeof addr === "object" && addr !== null ? addr.port : port;
+    state.rpcPort = boundPort;
     console.error(
       `[openvsmobile-next] listening on 0.0.0.0:${boundPort} (ws path: /rpc)`,
     );
@@ -269,14 +222,6 @@ async function main(): Promise<void> {
       state.shutdownAll();
     } catch (err) {
       console.error("[openvsmobile-next] shutdown error:", err);
-    }
-    // Wait for plugin processes to actually die (SIGTERM → grace → SIGKILL)
-    // before closing the HTTP server; otherwise plugins outlive the socket
-    // they were notifying through.
-    try {
-      await pluginHost.shutdown();
-    } catch (err) {
-      console.error("[openvsmobile-next] plugin shutdown error:", err);
     }
     try {
       terminalPersistence.close();

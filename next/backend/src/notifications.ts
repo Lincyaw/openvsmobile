@@ -26,8 +26,7 @@ import { RpcError, RPC_ERR } from "./rpc.js";
 
 /// Title length cap from §4.5 ("≤80 chars").
 const TITLE_MAX_LEN = 80;
-/// Body cap. Spec phrasing was "recommended"; tightened to hard cap because
-/// oversized JSON in SQLite slows queries — bump if real plugins need more.
+/// Limit the size of the body stored in SQLite.
 const BODY_MAX_BYTES = 16 * 1024;
 /// Source string cap. Free-form, but a 4 KB tag is almost certainly a bug.
 const SOURCE_MAX_LEN = 256;
@@ -40,7 +39,7 @@ const DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60;
 const GC_MIN_INTERVAL_MS = 60 * 60 * 1000;
 /// Insert-count cadence for the second sweep trigger. Every Nth successful
 /// insert runs a sweep after the row is persisted. 100 was picked so a
-/// chatty plugin (1/sec) gets a sweep every ~2 minutes; a normal one (a
+/// chatty sender (1/sec) gets a sweep every ~2 minutes; a normal one (a
 /// few per hour) is bounded by GC_MIN_INTERVAL_MS via `list` calls.
 const GC_INSERT_PERIOD = 100;
 /// Current schema version recorded in `schema_meta`. Bumped only on a
@@ -80,25 +79,7 @@ export interface NotificationSpoken {
   detail?: string;
 }
 
-export interface NotificationReplyTargetPlugin {
-  kind: "plugin";
-  pluginId: string;
-  panelId?: string;
-}
-
-export type NotificationReplyTarget = NotificationReplyTargetPlugin;
-
-export interface NotificationReply {
-  target: NotificationReplyTarget;
-  event?: string;
-  context?: unknown;
-  placeholder?: string;
-  confirmRequired?: boolean;
-}
-
-/// The wire-shape Notification — what fan-out emits, what `notification.list`
-/// returns, what the foreground service POSTs back to the client UI. Matches
-/// design §4.5 verbatim. `widget` is opaque JSON in v0 (renderer is PR-D).
+/// Wire format shared by notification.list and subscriber events.
 export interface Notification {
   id: string;
   source: string;
@@ -109,7 +90,6 @@ export interface Notification {
   links?: NotificationLink[];
   action?: NotificationAction;
   spoken?: NotificationSpoken;
-  reply?: NotificationReply;
   groupKey?: string;
   supersedes?: string;
   supersededBy?: string;
@@ -117,7 +97,6 @@ export interface Notification {
   ttl?: number;
   ttlUntil?: number | null;
   timestamp: number;
-  widget?: unknown;
   readBy?: string[];
 }
 
@@ -134,13 +113,11 @@ export interface NotificationInput {
   links?: NotificationLink[];
   action?: NotificationAction;
   spoken?: NotificationSpoken;
-  reply?: NotificationReply;
   groupKey?: string;
   supersedes?: string;
   important?: boolean;
   ttl?: number;
   timestamp?: number;
-  widget?: unknown;
 }
 
 // ----- 3. Validation -----
@@ -266,48 +243,6 @@ function validateSpoken(raw: unknown): NotificationSpoken | undefined {
   return out;
 }
 
-function validateReply(raw: unknown): NotificationReply | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (!isPlainObject(raw)) fail("reply must be an object");
-  if (!isPlainObject(raw.target)) fail("reply.target must be an object");
-  const targetRaw = raw.target;
-  if (targetRaw.kind !== "plugin") {
-    fail('reply.target.kind must be "plugin"');
-  }
-  const pluginId = targetRaw.pluginId;
-  if (typeof pluginId !== "string" || pluginId.length === 0) {
-    fail("reply.target.pluginId must be a non-empty string");
-  }
-  const target: NotificationReplyTargetPlugin = { kind: "plugin", pluginId };
-  if (targetRaw.panelId !== undefined && targetRaw.panelId !== null) {
-    if (typeof targetRaw.panelId !== "string" || targetRaw.panelId.length === 0) {
-      fail("reply.target.panelId must be a non-empty string when provided");
-    }
-    target.panelId = targetRaw.panelId;
-  }
-  const out: NotificationReply = { target };
-  if (raw.event !== undefined && raw.event !== null) {
-    if (typeof raw.event !== "string" || raw.event.length === 0) {
-      fail("reply.event must be a non-empty string when provided");
-    }
-    out.event = raw.event;
-  }
-  if (raw.context !== undefined) out.context = raw.context;
-  if (raw.placeholder !== undefined && raw.placeholder !== null) {
-    if (typeof raw.placeholder !== "string") {
-      fail("reply.placeholder must be a string when provided");
-    }
-    out.placeholder = raw.placeholder;
-  }
-  if (raw.confirmRequired !== undefined && raw.confirmRequired !== null) {
-    if (typeof raw.confirmRequired !== "boolean") {
-      fail("reply.confirmRequired must be boolean when provided");
-    }
-    out.confirmRequired = raw.confirmRequired;
-  }
-  return out;
-}
-
 /// Validate + normalize a raw inbound payload. Throws RpcError (with code
 /// `invalidParams`) on schema violations — the HTTP layer maps that to 400,
 /// the RPC layer surfaces it as the standard JSON-RPC error frame.
@@ -345,7 +280,6 @@ export function validateNotificationInput(raw: unknown): NotificationInput {
   const links = validateLinks(raw.links);
   const action = validateAction(raw.action);
   const spoken = validateSpoken(raw.spoken);
-  const reply = validateReply(raw.reply);
 
   let groupKey: string | undefined;
   if (raw.groupKey !== undefined && raw.groupKey !== null) {
@@ -389,10 +323,6 @@ export function validateNotificationInput(raw: unknown): NotificationInput {
     timestamp = raw.timestamp;
   }
 
-  // `widget` is opaque in v0; renderer lives in PR-D. We accept any JSON
-  // value so the sender can prepare it now, but we don't validate shape.
-  const widget = raw.widget;
-
   const out: NotificationInput = {
     source: raw.source,
     level: raw.level as NotificationLevel,
@@ -403,13 +333,11 @@ export function validateNotificationInput(raw: unknown): NotificationInput {
   if (links !== undefined) out.links = links;
   if (action !== undefined) out.action = action;
   if (spoken !== undefined) out.spoken = spoken;
-  if (reply !== undefined) out.reply = reply;
   if (groupKey !== undefined) out.groupKey = groupKey;
   if (supersedes !== undefined) out.supersedes = supersedes;
   if (important !== undefined) out.important = important;
   if (ttl !== undefined) out.ttl = ttl;
   if (timestamp !== undefined) out.timestamp = timestamp;
-  if (widget !== undefined) out.widget = widget;
   return out;
 }
 
@@ -440,8 +368,6 @@ interface PayloadBlob {
   links?: NotificationLink[];
   action?: NotificationAction;
   spoken?: NotificationSpoken;
-  reply?: NotificationReply;
-  widget?: unknown;
 }
 
 function defaultDbPath(): string {
@@ -627,8 +553,6 @@ export class NotificationStore {
     if (input.links !== undefined) payload.links = input.links;
     if (input.action !== undefined) payload.action = input.action;
     if (input.spoken !== undefined) payload.spoken = input.spoken;
-    if (input.reply !== undefined) payload.reply = input.reply;
-    if (input.widget !== undefined) payload.widget = input.widget;
     const payloadJson =
       Object.keys(payload).length > 0 ? JSON.stringify(payload) : null;
 
@@ -843,8 +767,6 @@ function rowToNotification(row: DbRow): Notification {
       if (blob.links !== undefined) out.links = blob.links;
       if (blob.action !== undefined) out.action = blob.action;
       if (blob.spoken !== undefined) out.spoken = blob.spoken;
-      if (blob.reply !== undefined) out.reply = blob.reply;
-      if (blob.widget !== undefined) out.widget = blob.widget;
     } catch {
       // Corrupt payload blob → drop the optional fields silently. The row's
       // core data (title/body/level) is still useful.
@@ -939,10 +861,6 @@ export class NotificationHub {
   public list(query: ListQuery): { items: Notification[]; cursor?: number } {
     this.maybeSweepOnList();
     return this.store.list(query);
-  }
-
-  public get(id: string): Notification | null {
-    return this.store.get(id);
   }
 
   public markRead(ids: string[], deviceId: string): void {

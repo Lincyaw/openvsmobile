@@ -72,7 +72,7 @@ void main() {
     expect(find.byIcon(Icons.qr_code_scanner), findsOneWidget);
   });
 
-  testWidgets('renders active backend as the Files/Plugins target', (
+  testWidgets('renders active backend as the Files/Ports target', (
     tester,
   ) async {
     final appState = AppState(client: BackendClient());
@@ -84,7 +84,7 @@ void main() {
     await _pump(tester, state, appState: appState);
     expect(find.text('home'), findsOneWidget);
     expect(find.textContaining('h.local:7860'), findsOneWidget);
-    expect(find.textContaining('Files/Plugins target'), findsOneWidget);
+    expect(find.textContaining('Files/Ports target'), findsOneWidget);
     expect(find.text('Files'), findsOneWidget);
     expect(find.byIcon(Icons.dns_outlined), findsOneWidget);
     // PopupMenuButton is present.
@@ -117,7 +117,7 @@ void main() {
 
     await tester.tap(find.byType(PopupMenuButton<String>).last);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Use for Files/Plugins'));
+    await tester.tap(find.text('Use for Files/Ports'));
     await tester.pumpAndSettle();
 
     expect(switched, 'b2');

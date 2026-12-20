@@ -15,7 +15,7 @@ void main() {
       'terminal.create',
       'terminal.dispose',
       'terminal.resize',
-      'plugin.invokeCommand',
+      'terminal.web.open',
     ]) {
       await expectLater(
         client.call(method).timeout(const Duration(milliseconds: 100)),

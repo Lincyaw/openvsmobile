@@ -303,6 +303,19 @@ class BackendTarget {
     };
   }
 
+  String get shortIrohLabel {
+    final raw = (irohEndpointId ?? irohTicket ?? '').trim();
+    if (raw.isEmpty) return 'ticket';
+    return raw.length > 12 ? raw.substring(0, 12) : raw;
+  }
+
+  String get endpointLabel => switch (transport) {
+    BackendTransport.websocket => host.isEmpty ? 'websocket' : '$host:$port',
+    BackendTransport.iroh => 'iroh:$shortIrohLabel',
+  };
+
+  String get displayName => name.trim().isEmpty ? endpointLabel : name.trim();
+
   BackendTarget copyWith({
     String? name,
     String? host,

@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mobilecode/app_state.dart';
 import 'package:mobilecode/backend_client.dart';
 import 'package:mobilecode/models.dart';
-import 'package:mobilecode/selection_context.dart';
 import 'package:mobilecode/state/terminals_notifier.dart';
 
 const _workspace = Workspace(
@@ -77,14 +76,6 @@ void main() {
       _workspace.id,
       FileTreeNode(path: _workspace.root, name: _workspace.label, isDir: true),
     );
-    final selection = SelectionContext.fromFileOffsets(
-      path: '/tmp/ws-1/lib/a.dart',
-      fullText: 'hello world',
-      baseOffset: 0,
-      extentOffset: 5,
-      language: 'dart',
-    )!;
-    appState.setSelectionContext(selection);
     appState.setChangesView(true);
 
     expect(appState.currentWorkspace, _workspace);
@@ -103,44 +94,8 @@ void main() {
     expect(appState.terminalSessionFor(_session.id), isNull);
     expect(appState.terminalForIfKnown(_session.id), isNull);
     expect(appState.fileTreeFor(_workspace.id), isNull);
-    expect(appState.selectionContext, isNull);
     expect(appState.changesViewActive, isFalse);
   });
-
-  test(
-    'selection context can be scoped and serialized for plugin commands',
-    () {
-      final appState = AppState(client: BackendClient());
-      addTearDown(appState.dispose);
-      final selection = SelectionContext.fromFileOffsets(
-        path: '/tmp/ws-1/lib/a.dart',
-        fullText: 'hello\nworld',
-        baseOffset: 6,
-        extentOffset: 11,
-        language: 'dart',
-      )!;
-
-      appState.setSelectionContext(selection);
-      appState.clearSelectionContext(sourceId: 'file:/other.dart');
-      expect(appState.selectionContext, selection);
-
-      expect(selection.toJson(), {
-        'source': 'file',
-        'sourceId': 'file:/tmp/ws-1/lib/a.dart',
-        'path': '/tmp/ws-1/lib/a.dart',
-        'text': 'world',
-        'language': 'dart',
-        'range': {
-          'start': {'line': 2, 'column': 1},
-          'end': {'line': 2, 'column': 6},
-          'endExclusive': true,
-        },
-      });
-
-      appState.clearSelectionContext(sourceId: selection.sourceId);
-      expect(appState.selectionContext, isNull);
-    },
-  );
 
   test('refreshTerminals caps terminal history replay size', () async {
     final client = _TerminalHistoryClient();

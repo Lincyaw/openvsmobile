@@ -7,7 +7,6 @@ The rulebook both humans and review agents apply when reviewing code under `next
 ## Scope
 
 - These rules apply to everything under `next/`.
-- Plugin code (when the plugin host lands) lives outside this repo. Plugin **contract** rules in §3 still apply.
 
 ---
 
@@ -15,21 +14,19 @@ The rulebook both humans and review agents apply when reviewing code under `next
 
 ### Philosophy
 
-The backend is a **thin, well-typed, transport-uniform mediator** between the Flutter client and plugin processes. It is not a CMS, an ORM, or a workflow engine. Its job is: validate, scope, dispatch, stream. Anything that smells like business logic is either a plugin or out of scope.
+The backend validates and scopes requests, manages workspaces and terminals, and transports web previews and notifications over the authenticated RPC connection.
 
 ### Hard rules
 
 **One logical RPC stream.** A single persistent JSON-RPC 2.0 stream carries app traffic in both directions. The default physical transport is WebSocket at `/rpc`; an optional Iroh bidirectional stream may carry the same envelopes for NAT-traversed remote access. HTTP endpoints are limited to `/healthz` and explicit sender APIs such as `/notify`. **No REST for core app state**, no GraphQL, no separate event channels. Streaming = JSON-RPC notification.
 
-**Streams are notifications, never polled.** Terminal output, file changes, plugin UI tree updates, git change events — pushed from backend to client. Clients never poll `git.status` on a timer. If a future feature wants polling, that's a design discussion, not an implementation choice.
+**Push streams to clients.** Terminal output, file changes, preview bytes and git events arrive through notifications. Clients never poll for changes.
 
-**Statefulness lives in one place.** `state.ts` (`ProcessState`) owns every long-lived resource: workspaces, PTYs, future plugin processes. Handlers reach into `ProcessState` but never instantiate live resources directly. **Connections come and go; `ProcessState` does not.** A client disconnect detaches a subscriber; it does not dispose any resource. Resources are disposed only by explicit RPC (`terminal.dispose`, `workspace.close`).
+**Keep long-lived resources in ProcessState.** Connections come and go while workspaces and PTYs survive. Preview streams belong to a single subscriber and close on disconnect.
 
 **Method dispatch lives in `rpc.ts`, not in the transport.** Transport adapters accept inbound JSON-RPC objects and hand them to `Connection`, which forwards them to the dispatcher. `rpc.ts` owns the method table, per-method param shape validation, error code mapping, and the handler bodies. This keeps dispatch transport-agnostic across WebSocket and Iroh and prevents handlers from drifting into the framing layer.
 
-**Workspace scoping at the gate.** Every `fs.*` and `terminal.*` call carries a `workspaceId`. Path validation (realpath, escape-check) happens before any IO, in one choke point. Per-handler ad-hoc validation is a bug. Out-of-scope vs. not-found errors are intentionally indistinguishable on the wire.
-
-**Capability gating at the gate.** Future plugin RPC calls are gated against the plugin's manifest. Like workspace scoping, this happens in one place (`connection.ts` or `rpc.ts` — pick one, document it), not scattered across handlers.
+**Scope requests at the gate.** Validate workspace paths with realpath and the containment check before file operations. Terminal actions use session IDs. Ports targets the active backend. Web previews accept only a port and scheme on backend loopback.
 
 **Errors are structured.** Every error throws a typed `RpcError` with one of the codes registered in `src/rpc.ts`. No `throw new Error("something went wrong")`. The client switches on the code; the message is human text and may change without semver impact.
 
@@ -92,7 +89,7 @@ We do **not** adopt a state-management framework (no Provider / Riverpod / Bloc 
 
 **Errors surface uniformly.** SnackBar from `ScaffoldMessenger` for transient errors. Inline error widgets for screen-level errors ("couldn't load files"). No bespoke dialog libraries. No multiple toast plugins.
 
-**English-only strings in v0.** No `intl`, no `arb`, no locale-aware date formatting until the plugin host stabilizes. When i18n arrives it'll touch every screen — do it once, not piecemeal. *[Open call: §9.]*
+**English-only strings in v0.** Introduce localization consistently across screens when needed.
 
 **No singletons outside `AppState` + `SettingsStore` + `BackendClient`.** No global `key`s outside the navigator. No `static late` instances accessed from widgets.
 
@@ -126,50 +123,13 @@ lib/services/            Stateful cross-screen logic that doesn't fit
 
 ---
 
-## 3. Plugin contract (forward-looking)
+## 3. Web services
 
-When the plugin host lands, plugins live outside this repo but conform to a strict contract enforced by the backend.
-
-### Philosophy
-
-Plugins are **untrusted by default**. They are processes, not modules. The process boundary is the security boundary. Plugin authors do not negotiate access at runtime — they declare it in `plugin.json` and get exactly that, or the call returns `capability_denied`.
-
-### Hard rules
-
-**One process per plugin.** No in-process plugin hosting. No shared-library loading. No JavaScript sandboxing (`vm.runInContext`). The kernel is our sandbox.
-
-**Manifest is the contract.** Capabilities listed in `plugin.json` are the only ones the backend grants. Adding a capability requires a new manifest and a re-install — there is no "request more permissions at runtime" path.
-
-**Capabilities are coarse but explicit.**
-- `fs: "read"` → may call `workspace.readFile`, `workspace.listDir`.
-- `terminal: "spawn"` → may call `terminal.spawn`.
-- `network: ["api.anthropic.com"]` → outbound HTTPS to that exact host, no wildcards.
-- `secrets: ["anthropic.apiKey"]` → may read/write that exact secret key.
-
-**No ambient access.** Plugins do not see `$HOME`, `$PATH`, DNS for hosts outside their `network` list, or processes other than their own. The backend mediates everything.
-
-**UI is data, not code.** Plugins return widget trees (`UiNode`). No `eval`-able strings, no function pointers, no Turing-complete escape hatch. If the widget vocabulary can't express a behavior, raise it as a vocabulary-extension request (§4.3 of the design doc).
-
-**Plugin failures are contained.** A plugin crash kills only that plugin. The backend emits `plugin.stateChanged`; the client offers "restart plugin". Other plugins and the backend itself are unaffected.
-
-**Plugin secrets go through the OS keystore.** Plugins never persist secrets to their own storage. The `secrets.*` API reads/writes from the platform keystore, scoped by plugin ID.
-
-**Plugin IDs are reverse-DNS.** `com.example.foo`. Panel/command/status IDs are namespaced under the plugin ID (`com.example.foo.chat`). Backend enforces uniqueness across installed plugins.
-
-**Plugin UI is full-render in v0.** Plugins re-emit the whole panel tree on any state change. Incremental patches are v1.
-
-### What the plugin can and cannot see
-
-```
-Plugin process            stdio JSON-RPC              Backend
-  workspace.readFile() ──────────────────▶  capability check
-                                              ↓ if ok
-                                              read with workspaceId scope
-                                              ↓
-                       ◀──────────────────  result or capability_denied
-```
-
-The plugin **does not** see file paths outside its workspace, env vars from the host, the bearer token, the user's other plugins, or any RPC method not explicitly listed in §3.3 of the design doc.
+- The Ports tab lists listeners for the active backend user. Discovery reads the OS socket table on demand. It must never probe a service or open sockets to guess its protocol.
+- Manual entry accepts an integer port from 1 to 65535. The browser can open HTTP and HTTPS services with WebSocket upgrades through the authenticated transport.
+- Keep destinations on backend loopback. Never expose a JavaScript bridge, accept a remote host parameter or publish a new network listener.
+- Terminal links stay on their owning backend. Never display private launch parameters in the port list or logs.
+- Close streams with the browser. Leave the underlying service and terminal alone.
 
 ---
 
@@ -180,7 +140,6 @@ The plugin **does not** see file paths outside its workspace, env vars from the 
 - **Backend files:** `camelCase.ts` (matches existing: `runtimeInfo.ts`, `terminal.ts`).
 - **Backend types / classes:** `PascalCase`. No `I` prefix on interfaces.
 - **Dart files:** `snake_case.dart`. Widget classes `PascalCase`.
-- **Plugin IDs:** reverse-DNS. `com.org.plugin-name`.
 - **`SharedPreferences` keys:** `kebab-case`. `server-host`, `bearer-token`.
 - **Git tags:** `backend-v<semver>`; future `app-v<semver>`.
 
@@ -192,7 +151,7 @@ Avoid abbreviations except the universally understood (`id`, `cli`, `pty`, `pwd`
 
 - **Backend:** every public method throws an `RpcError` with a JSON-RPC numeric code from the project table. New error conditions get a new code, registered in `src/rpc.ts`. Reuse over invention.
 - **Client:** every catch decides between surface-to-user (SnackBar / inline error) or escalate (rethrow with context). Don't silently swallow.
-- **Plugin protocol:** capability denials use `-32001`. Workspace-scope violations use `-32602` (invalid params) — paths outside the workspace and non-existent paths are indistinguishable on the wire.
+- **Workspace scope violations** use `-32602` (invalid params). Out-of-scope and absent paths are indistinguishable on the wire.
 
 ---
 
@@ -231,7 +190,7 @@ These were judgment calls. Recording them so they don't get re-debated every PR.
 | 2 | All server-derived state is in `AppState`, not in widgets | One subscription surface; survives screen rebuilds; the "is it server-side?" check is unambiguous |
 | 2 | Material 3, seed color allowed, deeper theming deferred | Mild chrome identity has no cost; full theming waits for a designer |
 | 2 | English-only strings, no `intl` in v0 | i18n touches every screen; do it once, not piecemeal |
-| 3 | `network` capability whitelists are exact hosts, no wildcards | Conservative default; widens later if a real plugin needs it |
+| 3 | Browser targets use backend loopback only | Preview local development services without exposing ports to the network |
 | 4 | SharedPreferences keys are kebab-case (`server-host`, `bearer-token`) | No legacy migration — renames break existing installs; we accept that for v0 |
 | 6 | No FS / PTY mocks | Real thing is fast enough; mock drift is the main test-failure mode in CI |
 

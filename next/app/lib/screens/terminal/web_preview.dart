@@ -1,22 +1,26 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import '../../services/web_panel.dart';
 
 Future<void> showWebPreview(
   BuildContext context,
   List<Uri> links,
-  WebPanel? Function() create,
-) async {
+  WebPanel? Function() create, {
+  Uri? destination,
+}) async {
   final nav = Navigator.of(context);
-  final target = await showModalBottomSheet<Uri>(
-    context: context,
-    useSafeArea: true,
-    isScrollControlled: true,
-    showDragHandle: true,
-    builder: (_) => _PortPicker(links: links),
-  );
+  final target =
+      destination ??
+      await showModalBottomSheet<Uri>(
+        context: context,
+        useSafeArea: true,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (_) => _PortPicker(links: links),
+      );
   if (!context.mounted || target == null) return;
   await nav.push(
     MaterialPageRoute<void>(
@@ -54,9 +58,7 @@ class _PortPickerState extends State<_PortPicker> {
               style: Theme.of(context).textTheme.titleLarge,
             ),
             const SizedBox(height: 8),
-            const Text(
-              'Open a web service running on this terminal’s backend.',
-            ),
+            const Text('Open a web service running on this backend.'),
             if (widget.links.isNotEmpty) ...[
               const SizedBox(height: 20),
               Text(
@@ -155,9 +157,11 @@ class _Browser extends StatefulWidget {
 }
 
 class _BrowserState extends State<_Browser> {
+  static const _lifecycle = MethodChannel('dev.lincyaw.mobilecode/web_preview');
+  MethodChannel? _rendererEvents;
   WebPanel? _panel;
   WebViewController? _web;
-  bool _failed = false;
+  String? _error;
   int _progress = 0;
 
   @override
@@ -166,16 +170,36 @@ class _BrowserState extends State<_Browser> {
     _open();
   }
 
-  Future<void> _open() async {
+  void _close() {
+    _rendererEvents?.setMethodCallHandler(null);
+    _rendererEvents = null;
+    _web = null;
     _panel?.close();
+    _panel = null;
+  }
+
+  void _fail(
+    WebPanel? panel, [
+    String message = 'Could not open this web server.',
+  ]) {
+    if (!mounted || panel != _panel) return;
+    _close();
+    setState(() => _error = message);
+  }
+
+  Future<void> _open() async {
+    _close();
     final panel = _panel = widget.create();
+    if (panel == null) {
+      _fail(null);
+      return;
+    }
     setState(() {
-      _failed = false;
+      _error = null;
       _progress = 0;
-      _web = null;
     });
     try {
-      final uri = await panel!.open(widget.target);
+      final uri = await panel.open(widget.target);
       if (!mounted || panel != _panel) return;
       final web = WebViewController();
       await web.setJavaScriptMode(JavaScriptMode.unrestricted);
@@ -193,29 +217,45 @@ class _BrowserState extends State<_Browser> {
             if (mounted && panel == _panel) setState(() => _progress = value);
           },
           onWebResourceError: (error) {
-            if (mounted && panel == _panel && error.isForMainFrame == true) {
-              setState(() => _failed = true);
-            }
+            if (error.isForMainFrame == true) _fail(panel);
           },
         ),
       );
       if (!mounted || panel != _panel) return;
+      final platform = web.platform;
+      if (platform is AndroidWebViewController) {
+        // Scope callbacks to this view. A late exit from an old renderer
+        // must never close the replacement created by Try again.
+        final id = platform.webViewIdentifier;
+        _rendererEvents = MethodChannel('${_lifecycle.name}/$id')
+          ..setMethodCallHandler((call) async {
+            if (call.method == 'rendererGone') {
+              _fail(panel, 'The web viewer stopped.');
+            }
+          });
+        await _lifecycle.invokeMethod<void>('watch', {
+          'id': id,
+          'origin': uri.origin,
+        });
+        if (!mounted || panel != _panel) return;
+      }
       setState(() => _web = web);
       await web.loadRequest(uri);
     } catch (_) {
-      if (mounted && panel == _panel) setState(() => _failed = true);
+      _fail(panel);
     }
   }
 
   @override
   void dispose() {
-    _panel?.close();
+    _close();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final web = _web;
+    final error = _error;
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -225,17 +265,17 @@ class _BrowserState extends State<_Browser> {
           IconButton(
             icon: const Icon(Icons.refresh),
             tooltip: 'Reload page',
-            onPressed: _failed ? _open : web?.reload,
+            onPressed: error != null ? _open : web?.reload,
           ),
         ],
       ),
       body: SafeArea(
-        child: _failed
+        child: error != null
             ? Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Text('Could not open this web server.'),
+                    Text(error),
                     const SizedBox(height: 12),
                     FilledButton(
                       onPressed: _open,

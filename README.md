@@ -27,7 +27,15 @@ Backends -> Add backend -> Scan QR
 Iroh is bundled and enabled by default. Use `OPENVSMOBILE_IROH=0` only when
 you explicitly need a WebSocket-only backend for debugging.
 
-More details: [next/README.md](next/README.md).
+More details in [next/README.md](next/README.md).
+
+## Open a development server
+
+Choose **Ports** in the Android app. Select the backend, then **HTTP** or
+**HTTPS** next to a listening port. **Open port** lets you enter a port
+manually. Traffic goes through the existing authenticated connection.
+For full URLs with launch parameters, use the globe in **Terminal**.
+See [web preview examples](next/examples/terminal-web/README.md).
 
 ## Self-hosted Iroh relay
 
